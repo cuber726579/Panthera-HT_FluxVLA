@@ -20,14 +20,17 @@ import numpy as np
 import torch
 import zmq
 
+from .policy import InferencePolicy, _as_numpy
 from .serializers import (FORMAT_PROTOBUF, MsgSerializer, ObsSerializer,
                           decode_predict_request, detect_format,
                           encode_predict_response)
 
 
-def serialize_actions(actions: torch.Tensor) -> bytes:
+def serialize_actions(actions: torch.Tensor | np.ndarray) -> bytes:
     buf = io.BytesIO()
-    np.save(buf, actions.cpu().numpy(), allow_pickle=False)
+    if isinstance(actions, torch.Tensor):
+        actions = _as_numpy(actions)
+    np.save(buf, actions, allow_pickle=False)
     return buf.getvalue()
 
 
@@ -191,6 +194,8 @@ def create_server(
     port: int = 5555,
     device: str = 'cuda:0',
     mixed_precision_dtype=torch.bfloat16,
+    model_dtype: torch.dtype | None = None,
+    metadata: dict | None = None,
 ) -> PolicyServer:
     """Create a ZMQ server that wraps a VLA model.
 
@@ -203,11 +208,16 @@ def create_server(
         port: Bind port.
         device: CUDA device.
         mixed_precision_dtype: Dtype for autocast.
+        model_dtype: Optional dtype for floating model parameters and inputs.
+        metadata: Deployment information exposed by get_status.
     """
-    torch_device = torch.device(device)
-    vla.eval()
-    vla.to(torch_device)
+    policy = InferencePolicy(vla, dataset, denormalize_action, task_suite_name,
+                             device, mixed_precision_dtype, model_dtype, metadata)
+    return create_policy_server(policy, host, port)
 
+
+def create_policy_server(policy, host, port) -> PolicyServer:
+    """Expose the shared policy through the single-process REP protocol."""
     lock = threading.Lock()
     total_requests = 0
     total_infer_time = 0.0
@@ -221,47 +231,7 @@ def create_server(
 
         obs = _obs_dict if _obs_dict is not None else \
             ObsSerializer.from_bytes(obs_data)
-        denormalize_context = {}
-        if isinstance(obs, dict) and obs.get('qpos') is not None:
-            denormalize_context['state'] = np.asarray(
-                obs['qpos'], dtype=np.float32).copy()
-
-        if dataset is not None:
-            result = dataset(obs)
-            batch = result[0] if isinstance(result, tuple) else result
-            if 'state' not in denormalize_context:
-                raw_state = getattr(dataset, 'last_raw_state', None)
-                if raw_state is not None:
-                    denormalize_context['state'] = np.asarray(
-                        raw_state, dtype=np.float32).copy()
-        else:
-            batch = obs
-        if unnorm_key:
-            batch['unnorm_key'] = unnorm_key
-
-        t0 = time.perf_counter()
-        autocast_enabled = (
-            torch_device.type == 'cuda'
-            and mixed_precision_dtype in {torch.bfloat16, torch.float16})
-        with torch.no_grad(), torch.autocast(
-                torch_device.type,
-                dtype=mixed_precision_dtype,
-                enabled=autocast_enabled):
-            for k, v in batch.items():
-                if isinstance(v, torch.Tensor):
-                    batch[k] = v.to(torch_device)
-            actions = vla.predict_action(**batch)
-        infer_time = time.perf_counter() - t0
-
-        if denormalize_action is not None:
-            actions_np = actions.cpu().numpy()
-            d = denormalize_action(
-                dict(
-                    action=actions_np,
-                    task_suite_name=task_suite_name,
-                    **denormalize_context))
-            actions = torch.from_numpy(d.astype(np.float32))
-
+        actions, infer_time = policy.predict_action(obs, unnorm_key=unnorm_key)
         action_bytes = serialize_actions(actions)
 
         with lock:
@@ -288,6 +258,7 @@ def create_server(
             n = total_requests
             avg = (total_infer_time / n) if n > 0 else 0.0
         return {
+            **policy.metadata,
             'status': 'ready',
             'uptime_s': time.time() - start_time,
             'total_requests': n,

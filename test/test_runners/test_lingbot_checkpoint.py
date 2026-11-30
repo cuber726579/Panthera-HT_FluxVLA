@@ -54,6 +54,14 @@ def test_sharded_and_single_meta_policy_agree(tmp_path):
     assert torch.equal(one.bias, model.bias)
 
 
+def test_meta_shards_can_load_directly_at_inference_dtype(tmp_path):
+    weight, bias, _, _ = write_shards(tmp_path)
+    model = MetaLinear(3, 2, device='meta')
+    load_sharded_checkpoint(model, tmp_path, device='cpu', dtype=torch.bfloat16)
+    torch.testing.assert_close(model.weight, weight.bfloat16())
+    torch.testing.assert_close(model.bias, bias.bfloat16())
+
+
 @pytest.mark.parametrize('issue,exc,match', [
     ('missing_file', FileNotFoundError, 'bias.safetensors'),
     ('missing_key', ValueError, 'missing=.*weight'),

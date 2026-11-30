@@ -15,8 +15,10 @@ class AdaptiveNorm(nn.Module):
     def forward(self, x, timestep):
         value = x.float()
         norm = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6)
-        gamma = self.gamma(timestep).float()[:, None]
-        beta = self.beta(timestep).float()[:, None]
+        if timestep.ndim == 2:
+            timestep = timestep[:, None]
+        gamma = self.gamma(timestep).float()
+        beta = self.beta(timestep).float()
         return ((1 + gamma) * (self.weight * norm) + beta).to(x.dtype)
 
 
@@ -41,7 +43,10 @@ class PackedExperts(nn.Module):
         self.down_proj = nn.Parameter(torch.empty(count, width, inner))
 
     def forward(self, tokens, weights, indices, backend):
-        if backend in ('triton', 'triton_ordered'):
+        # The fused expert kernels are forward-only. RTC VJP differentiates
+        # the velocity w.r.t. the noisy actions, including the routed experts.
+        if backend in ('triton', 'triton_ordered') and not (
+                torch.is_grad_enabled() and tokens.requires_grad):
             from fluxvla.ops.triton.lingbot_moe import robby_moe_forward
             return robby_moe_forward(
                 tokens, weights, indices, self.gate_proj, self.up_proj,

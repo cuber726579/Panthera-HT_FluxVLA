@@ -183,12 +183,13 @@ class FlowMatching(nn.Module):
     def velocity(self, state, valid, positions, cache, actions, time):
         b, steps = actions.shape[:2]
         frac = torch.linspace(0, 1, 384, device=state.device)
-        phase = time[:, None] * ((1 / (0.004 *
+        phase = time[..., None] * ((1 / (0.004 *
                                        (4.0 / 0.004)**frac)) * 2 * math.pi)
         cond = torch.cat((phase.sin(), phase.cos()), dim=-1).to(state.dtype)
-        mixed = torch.cat((self.action_in_proj(actions), cond[:, None].expand(
-            -1, steps, -1)),
-                          dim=-1)
+        # Per-token time includes the state token at index zero.
+        action_cond = (cond[:, 1:] if time.ndim == 2 else
+                       cond[:, None].expand(-1, steps, -1))
+        mixed = torch.cat((self.action_in_proj(actions), action_cond), dim=-1)
         suffix = torch.cat(
             (self.state_proj(state)[:, None],
              self.action_time_mlp_out(F.silu(self.action_time_mlp_in(mixed)))),
@@ -216,7 +217,10 @@ class FlowMatching(nn.Module):
                state,
                image_grid_thw,
                noise=None,
-               action_joint_mask=None):
+               action_joint_mask=None,
+               prev_actions=None,
+               prefix_len=0,
+               rtc_config=None):
         shape = (state.size(0), 50, self.action_in_proj.in_features)
         if noise is not None and noise.shape != shape:
             raise ValueError(
@@ -231,6 +235,32 @@ class FlowMatching(nn.Module):
                                                 (shape[0], shape[-1])):
                 raise ValueError('Action joint mask must have shape [D] or [B, D]')
             action_joint_mask = action_joint_mask.unsqueeze(1)
+        rtc_config = rtc_config or {}
+        method = rtc_config.get('method', 'prefix' if prefix_len else 'none')
+        if method not in ('none', 'prefix', 'guidance'):
+            raise ValueError(f'Unknown RTC method: {method}')
+        if method == 'none' or (prev_actions is None and prefix_len == 0):
+            method = 'none'
+        elif (prev_actions is None or prev_actions.ndim != 3 or
+              prev_actions.shape[0] != shape[0] or prev_actions.shape[2] != shape[2]
+              or not 0 < prefix_len <= prev_actions.shape[1] <= shape[1]):
+            raise ValueError('RTC requires [B, L, D] targets and 0 < prefix_len <= L <= 50')
+        if method != 'none':
+            prev_actions = prev_actions.to(device=state.device)
+        if method == 'prefix':
+            prefix = torch.arange(shape[1], device=state.device) < prefix_len
+            locked = prefix[None, :, None]
+            if action_joint_mask is not None:
+                locked = locked & action_joint_mask
+            target = F.pad(prev_actions[:, :prefix_len], (0, 0, 0, shape[1] - prefix_len))
+            model_target = target.to(state.dtype)
+        elif method == 'guidance':
+            from fluxvla.engines.utils.rtc_guidance import (
+                apply_rtc_guidance, compute_prefix_weights)
+            decay_end = min(prev_actions.size(1), rtc_config.get('decay_end', 2 * prefix_len))
+            weights = compute_prefix_weights(
+                shape[1], prefix_len, decay_end,
+                rtc_config.get('schedule', 'exp'), state.device)
         x, valid, positions, visual_mask, deepstack = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks, image_grid_thw)
         mask = (valid[:, :, None] & valid[:, None, :]).tril()
@@ -248,12 +278,28 @@ class FlowMatching(nn.Module):
         actions = initial_noise
         dt = state.new_tensor(-0.1)
         time = state.new_tensor(1.)
-        for _ in range(10):
-            actions = actions + dt * self.velocity(state, valid, positions,
-                                                   cache, actions,
-                                                   time.expand(state.size(0)))
+        for step in range(10):
+            times = time.expand(state.size(0))
+            if method == 'prefix':
+                actions = torch.where(locked, model_target, actions)
+                action_times = torch.where(prefix, 0., times[:, None])
+                times = torch.cat((times[:, None], action_times), dim=1)
+            if method == 'guidance':
+                # Shared guidance uses the opposite time and velocity convention.
+                def to_clean(x):
+                    return -self.velocity(state, valid, positions, cache, x, times)
+
+                velocity = -apply_rtc_guidance(
+                    actions, to_clean, prev_actions, weights, step / 10,
+                    rtc_config.get('max_guidance_weight', 5.),
+                    use_vjp=rtc_config.get('use_vjp', False),
+                    action_mask=action_joint_mask)
+            else:
+                velocity = self.velocity(state, valid, positions, cache, actions, times)
+            actions = actions + dt * velocity
             time = time + dt
             if action_joint_mask is not None:
                 actions = torch.where(action_joint_mask, actions,
                                       time.clamp_min(0) * initial_noise)
-        return actions
+        # Keep the committed targets at their original precision for the decoder.
+        return torch.where(locked, target, actions) if method == 'prefix' else actions

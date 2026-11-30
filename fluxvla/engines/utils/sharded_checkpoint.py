@@ -21,7 +21,7 @@ def _validate_keys(expected, available, ignored):
                          f'unexpected={sorted(unexpected)}')
 
 
-def _load_tensors(model, expected, keys, get_tensor, *, assign):
+def _load_tensors(model, expected, keys, get_tensor, *, assign, device=None, dtype=None):
     prepare = getattr(model, 'prepare_checkpoint_tensor', None)
     tensors = {}
     for key in keys:
@@ -29,7 +29,10 @@ def _load_tensors(model, expected, keys, get_tensor, *, assign):
         if tensor.shape != expected[key].shape:
             raise ValueError(f'{key}: checkpoint shape {tensor.shape}, '
                              f'expected {expected[key].shape}')
-        tensors[key] = prepare(key, tensor) if prepare else tensor
+        tensor = prepare(key, tensor) if prepare else tensor
+        if assign and device is not None:
+            tensor = tensor.to(device=device, dtype=dtype if tensor.is_floating_point() else None)
+        tensors[key] = tensor
     model.load_state_dict(tensors, strict=False, assign=assign)
 
 
@@ -49,7 +52,7 @@ def load_single_checkpoint(model, state):
         assign=any(t.is_meta for t in expected.values()))
 
 
-def load_sharded_checkpoint(model, directory):
+def load_sharded_checkpoint(model, directory, *, device=None, dtype=None):
     index = json.loads(
         (directory / 'model.safetensors.index.json').read_text())
     mapping = index['weight_map']
@@ -71,7 +74,8 @@ def load_sharded_checkpoint(model, directory):
                     f'{name}: tensor names differ from checkpoint index')
             loaded = keys & expected.keys()
             _load_tensors(
-                model, expected, loaded, shard.get_tensor, assign=assign)
+                model, expected, loaded, shard.get_tensor, assign=assign,
+                device=device, dtype=dtype)
             report[name] = dict(loaded=len(loaded), skipped=len(keys - loaded))
             logging.getLogger(__name__).info(
                 '%s: loaded %d tensors, skipped %d training tensors', name,

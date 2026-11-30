@@ -71,7 +71,7 @@ class LingBotVLAV2(nn.Module):
             return tensor.bfloat16().float()
         return tensor
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def predict_action(self,
                        images,
                        img_masks,
@@ -81,6 +81,9 @@ class LingBotVLAV2(nn.Module):
                        image_grid_thw,
                        noise=None,
                        action_joint_mask=None,
+                       prev_actions=None,
+                       prefix_len=0,
+                       rtc_config=None,
                        **kwargs):
         previous = torch.get_float32_matmul_precision()
         try:
@@ -91,11 +94,14 @@ class LingBotVLAV2(nn.Module):
             context = (
                 torch.autocast(states.device.type, enabled=False)
                 if dtype == torch.bfloat16 else nullcontext())
-            with context:
+            use_vjp = (rtc_config or {}).get('use_vjp', False)
+            with torch.inference_mode(not use_vjp), torch.no_grad(), context:
                 return self.model.sample(
                     images.to(dtype), img_masks, lang_tokens, lang_masks,
                     states.to(dtype), image_grid_thw,
                     noise.to(dtype) if noise is not None else None,
-                    action_joint_mask=action_joint_mask)
+                    action_joint_mask=action_joint_mask,
+                    prev_actions=prev_actions, prefix_len=prefix_len,
+                    rtc_config=rtc_config)
         finally:
             torch.set_float32_matmul_precision(previous)

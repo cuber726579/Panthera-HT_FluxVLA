@@ -112,17 +112,29 @@ class LingBotPantheraActions:
         state = item['model_state'][0].detach().float().cpu().numpy()
         return self.denormalize_actions(item['action'], state)
 
+    def normalize_actions(self, targets, normalized_state):
+        """Encode committed absolute targets relative to this inference request."""
+        relative = np.array(targets, dtype=np.float64, copy=True)
+        if relative.ndim != 2 or relative.shape[1] != 7 or not np.isfinite(relative).all():
+            raise ValueError('Expected finite Panthera action targets with shape [L, 7]')
+        relative[:, :6] -= self._arm_state(normalized_state)
+        packed = np.zeros((1, len(relative), 55), dtype=np.float32)
+        packed[0][:, _PANTHERA_SLOTS] = (relative - self.action_mean) / self.action_scale
+        return torch.from_numpy(packed)
+
+    def _arm_state(self, normalized_state):
+        if normalized_state.shape != (55, ):
+            raise ValueError('Expected a packed Panthera state of shape (55,)')
+        return normalized_state[:6] * self.state_scale[:6] + self.state_mean[:6]
+
     def denormalize_actions(self, actions, normalized_state):
         actions = np.asarray(actions)
         normalized_state = np.asarray(normalized_state)
         if actions.ndim != 3 or actions.shape[0] != 1 or actions.shape[-1] != 55:
             raise ValueError(f'Expected one [1, T, 55] action chunk, got {actions.shape}')
-        if normalized_state.shape != (55, ):
-            raise ValueError('Expected a packed Panthera state of shape (55,)')
         targets = actions[0][:, _PANTHERA_SLOTS] * self.action_scale + self.action_mean
         # Use the same rounded state that was sent to the BF16 policy.
-        targets[:, :6] += (
-            normalized_state[:6] * self.state_scale[:6] + self.state_mean[:6])
+        targets[:, :6] += self._arm_state(normalized_state)
         return targets.astype(np.float32)
 
 

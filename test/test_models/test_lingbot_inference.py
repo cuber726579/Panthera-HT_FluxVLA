@@ -98,3 +98,41 @@ def test_bf16_ordered_routing_repeats_exactly():
     assert expected.isfinite().all()
     for _ in range(8):
         torch.testing.assert_close(model(tokens), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('method,use_vjp', [('prefix', False), ('guidance', False),
+                                            ('guidance', True)])
+def test_rtc_conditions_suffix_and_ignores_unobserved_channels(method, use_vjp):
+    from types import SimpleNamespace
+    from fluxvla.models.third_party_models.lingbot_vla_v2.model import FlowMatching
+
+    valid = torch.ones((1, 1), dtype=torch.bool)
+    model = SimpleNamespace(
+        action_in_proj=SimpleNamespace(in_features=2),
+        embed_prefix=lambda *args: (None, valid, None, None, ()),
+        qwenvl_with_expert=SimpleNamespace(layers_forward=lambda *args, **kwargs: None))
+    # Couple the suffix to the prefix so a post-hoc overwrite would fail.
+    def velocity(state, valid, positions, cache, actions, times):
+        if method == 'prefix' and times.ndim == 2:
+            assert torch.all(times[:, 1:4] == 0)
+            torch.testing.assert_close(times[:, 4], times[:, 0])
+        return -actions.mean(1, keepdim=True).expand_as(actions) * 0.5
+
+    model.velocity = velocity
+    def sample(previous=None):
+        return FlowMatching.sample(
+            model, None, None, None, None, torch.zeros(1, 2), None,
+            noise=torch.zeros(1, 50, 2), action_joint_mask=torch.tensor([True, False]),
+            prev_actions=previous, prefix_len=3 if previous is not None else 0,
+            rtc_config=dict(method=method, use_vjp=use_vjp))
+
+    old = torch.ones(1, 5, 2)
+    with torch.no_grad():
+        plain = sample()
+        conditioned = sample(old)
+        old[:, :, 1] = 999
+        torch.testing.assert_close(conditioned, sample(old))
+    assert conditioned[:, 5:, 0].mean() > plain[:, 5:, 0].mean()
+    torch.testing.assert_close(conditioned[..., 1], plain[..., 1])
+    if method == 'prefix':
+        torch.testing.assert_close(conditioned[:, :3, 0], old[:, :3, 0])

@@ -1101,106 +1101,38 @@ pip install numpy==1.26.4
 - **提交前跑检查**：确保本地 pre-commit 通过、CI 为绿后再提 PR。
 - **提交信息规范**：建议使用 Conventional Commits（示例见贡献指南）。
 
-## Panthera 部署：异步推理与 RTC
+## Panthera 部署与离线回放
 
-`deploy/rollout_panthera.sh` 继续使用原有的
-`configs/pi05/pi05_paligemma_panthera_inference.py`，不需要新增 RTC 模型配置。
-默认仍为同步执行；部署参数集中在
-[`deploy/config/rollout_panthera.yaml`](deploy/config/rollout_panthera.yaml)。
-`runtime` 配置 Conda 环境和 CUDA 设备，`rollout` 配置模型、相机、控制、RTC 和日志参数。
-启动器使用当前 `python3` 读取 YAML（需要 PyYAML），再切换到配置中的机械臂 Python 环境。
-配置内的相对路径以仓库根目录为基准，支持 `${ROOT}`、`${SDK_ROOT}` 和 `~`。
-相机序列号请保留引号。
+`deploy/panthera/` 包含运行时模块，`scripts/panthera.sh` 分发启动命令，`configs/` 保存部署配置，`tools/` 提供离线回放，`tests/` 保存部署测试，`runs/` 保存回合数据。
+
+策略服务使用 `fluxvla` 环境，可运行在本机或远程 GPU 上。采集、录像和调度使用 `panthera` 环境，控制进程以 `spawn` 启动。两个环境都需要 `pyzmq` 和 `msgpack`。相机使用 `pyrealsense2`，远程 JPEG 编码使用 OpenCV，录像使用带 libx264 的 ffmpeg（也可使用 `imageio_ffmpeg` 附带的可执行文件）。
 
 ```bash
-# 使用默认 YAML；位置参数覆盖 YAML 中的 mode
-bash deploy/rollout_panthera.sh smoke
+profile=deploy/configs/openpi_panthera_15000_async.yaml
+bash deploy/scripts/panthera.sh check --config "$profile"
 
-# 使用其他配置文件（--config 的相对路径以当前工作目录为基准）
-bash deploy/rollout_panthera.sh smoke --config deploy/config/my_panthera.yaml
+# 在策略主机的单独终端中启动常驻服务
+bash deploy/scripts/panthera.sh serve --config "$profile" --device cuda:0
 
-# 仅检查解析后的启动命令，不加载模型或打开硬件
-bash deploy/rollout_panthera.sh --print-command
+# 纯软件 dry-run，使用模拟电机和模拟双相机
+bash deploy/scripts/panthera.sh dry-run --config "$profile" \
+  --set robot.simulated=true --set cameras.simulated=true
+
+# 实机交互回合
+bash deploy/scripts/panthera.sh rollout --config "$profile"
 ```
 
-`INFERENCE_MODE`、`RTC_METHOD`、`RTC_DELAY_STEPS`、`RTC_USE_VJP` 的非空环境变量
-仍可覆盖 YAML 中对应的小写字段：
+`check` 读取部署 YAML 和 SDK 的 `Follower.yaml`。可通过 `SDK_ROOT` 指定 SDK 安装目录。五份配置均按 `robot`、`cameras`、`trajectory`、`policy`、`recorder` 和 `session` 分组。命令行的 `--set section.key=value` 优先于环境变量及 YAML。远程部署时，将 `POLICY_ENDPOINT` 指向服务地址或 SSH 隧道的本地端口。客户端核对模型名与权重路径。两台主机的挂载目录可以不同，路径末尾须标识同一份权重，例如 `pi05-lora-15000step/model.safetensors` 或 `global_step_15000/hf_ckpt`。本地和 IPC 默认传输原始图像，远程默认使用 JPEG Q95。
+
+`dry-run` 默认读取真实串口反馈和相机画面，内部推进虚拟目标。纯软件测试使用上面的两个模拟开关。`rollout` 为实机运动入口，交互模式在每回合结束后先按配置回零或就地停稳，再刷盘并提示摆放场景。摆放完成后回车继续，也可输入新指令开始下一回合，或输入 `q` 退出。所有模式都可通过 `--config` 选择 PI0.5 或 LingBot 配置。配置中的 `robot.command_acceleration` 以 rad/s² 为单位，实际机械臂的标定与控制参数仍需在对应设备上验证。
+
+`INFERENCE_MODE` 选择 `sync` 或 `async`，`RTC_METHOD` 选择 `none`、`prefix` 或 `guidance`，`RTC_USE_VJP=1` 用于 guidance。同步执行每块前 `execute_steps` 步。启动时先运行一次普通推理，启用 RTC 时再预热所选 RTC 路径，包括配置的 VJP。随后按该模式测量 `policy.warmup_runs` 次。异步调度用这些稳态样本及后续请求的 P95 耗时加余量预留前缀，`rtc_initial_delay_s` 仅在尚无样本时生效。结果迟到或已承诺轨迹耗尽时，控制进程受限减速并保持，下一次请求重新同步。正常退出或收到 Ctrl+C 时，控制进程默认先制动再平滑回零。若工装遮挡零位，可设置 `--set robot.return_to_zero_on_exit=false`，控制进程将在制动至零速后就地停止。相机故障时就地制动；电机故障或反馈超时直接停机。
+
+每个回合的目录包含配置、命令与预测日志、双路 H.264 视频和帧元数据。`recorder.save_observations` 控制额外的 NPZ 观测存档。可用以下命令回放保存的预测，或运行部署单元测试：
 
 ```bash
-# 真实 CUDA 推理检查；不打开机械臂或相机
-INFERENCE_MODE=async RTC_METHOD=guidance bash deploy/rollout_panthera.sh smoke
-
-# 实机：异步执行 + 推理期 guidance（默认不计算 VJP，属于近似校正）
-INFERENCE_MODE=async RTC_METHOD=guidance bash deploy/rollout_panthera.sh rollout
-
-# 对照：仅异步，不使用 RTC
-INFERENCE_MODE=async RTC_METHOD=none bash deploy/rollout_panthera.sh rollout
-
-# 同步对照使用未启用平滑的同步配置
-INFERENCE_MODE=sync RTC_METHOD=none bash deploy/rollout_panthera.sh rollout --config deploy/config/openpi_panthera_15000.yaml
-```
-
-模型仍输出 50 步。同步模式的 `rollout.execute_steps` 是每块执行步数；异步模式中它是
-两次推理起点之间的目标动作步数间隔，缓冲不足时会提前推理；上一请求尚未完成时
-会延后。控制线程在推理期间继续执行旧轨迹，每周期执行一个 action。
-
-`RTC_DELAY_STEPS=0` 按最近 20 次请求端到端延迟的 P95、初始下限及
-`rollout.rtc_margin_steps` 估算预留前缀；首次模型预热不计入。设为 1～48 可固定长度。
-只有一个推理请求在途，新结果只替换预定切换边界以后的动作；晚到结果丢弃。
-缓冲耗尽时退出清理流程，不重复播放旧动作；开启加速度平滑时先按下述规则制动。
-该流程不会修复已有的反馈超时或回零故障。
-
-RTC 条件取自限幅后计划下发的绝对目标，按本次输入状态重算前六维增量，
-夹爪保留绝对开度，再复用原动作统计量归一化。实际下发仍检查关节限位、
-目标跳变与实测跟踪误差。默认保留 `previous-target` 状态语义。
-
-`RTC_METHOD=prefix` 提供硬前缀条件作为实验对照，效果需结合 checkpoint 训练方式验证。
-`RTC_USE_VJP=1` 仅用于 guidance，会启用输入梯度校正，应重新测量推理延迟。
-`smoke` 至少运行两次预测才会覆盖 RTC；第二次会改变状态并检查 prefix 重建误差。
-异步调度目前用于 `rollout`；`dry-run` 保持同步预览语义。
-
-`rollout.jsonl` 新增 `inference_request`，预测记录含 `origin`、`boundary`、
-`accepted`、`discard_reason`、`end_to_end_s` 和实际启用的 `rtc_method`。
-动作记录含单调时钟时间和轨迹版本；步数指已下发动作，不代表物理到位。
-
-### 动作加速度限制与离线回放
-
-`openpi_panthera_15000_async.yaml` 启用 `action_smoothing: acceleration`，
-`command_acceleration: 1.5`（rad/s²）是离线候选值，尚未实机验证。
-命令行默认 `action_smoothing=none`，保留旧配置的行为；加速度平滑仅支持异步模式。
-需要同步对照时同时设置 `action_smoothing: none` 和 `rtc_method: none`。
-
-新预测提交到动作缓冲之前，从保留前缀末端的位置和指令速度开始，逐步限制速度变化，
-并使用离散制动距离控制目标附近的减速与关节限位前的制动。前缀的位置、速度保持不变；
-下一次 RTC 使用平滑后的 `effective` 轨迹。控制线程直接执行缓冲中的位置/速度，
-保留实时反馈、跟踪误差和限位检查，不在执行时再次滤波。六关节速度上限仍是
-`min(command_velocity, max_joint_step * control_hz)`；夹爪继续独立限幅。
-新目标落在当前制动距离内时，可能越过新参考点后再返回，但不允许突破硬关节限位。
-
-正常结束、Ctrl+C、上层退出及缓冲耗尽时，控制线程先把指令速度降到零；配置启用回零时，
-继续以速度/加速度受限的轨迹回零并检查实测到位。电机、反馈或跟踪故障直接走停止路径，
-不会为了平滑而延后故障停止。正常制动/回零阶段保持夹爪目标，不消耗策略 action 步数。
-`rollout.jsonl` 的 `command_velocity_sdk` 记录六关节指令速度；
-`transitions.jsonl` 单独记录正常退出时的制动和回零指令。
-约束针对 `1/control_hz` 的名义指令周期，不等于电机实测加速度或实时调度保证。
-
-下面的回放只读取日志和机器人 YAML 限位，不加载 SDK、模型或相机：
-
-```bash
-python deploy/replay_action_smoothing.py \
-  deploy/runs/20261106_141820_rollout_3858124 \
-  deploy/runs/20261106_142314_rollout_3872904 \
-  --acceleration 1.5 --output /tmp/panthera_acceleration_replay
-```
-
-先验证关闭平滑能够逐步复现历史下发动作，再使用同一批预测和原安装版本回放平滑路径，
-检查前缀不变、速度/加速度界限及正常结束制动，输出 JSON 指标和 NPZ 曲线。
-这是固定预测、理想反馈的离线验证；历史实测反馈只用于差异统计，不能作为新轨迹的
-跟踪效果，也不能据此判断真实抓取成功率。`smoke` 仅验证模型路径，不替代控制平滑测试。
-
-```bash
-# 无硬件的调度、IPC、退出与原控制回归测试
-/home/sunteng/miniconda3/envs/panthera/bin/python -m unittest discover -s deploy -p 'test_*.py'
+python -m deploy.tools.replay_action_smoothing "$episode_dir" --output /tmp/panthera_replay
+python -m pytest -q deploy/tests
 ```
 
 ## 支持

@@ -7,92 +7,98 @@ versions are frozen from the log; this is not a counterfactual closed-loop run.
 import argparse
 import hashlib
 import json
+from dataclasses import fields
 from pathlib import Path
-import threading
+import sys
 import time
-from types import SimpleNamespace
 
 import numpy as np
 import yaml
 
-from action_scheduler import ActionBuffer, Reservation
-from rollout_panthera import (JointMapping, RobotControl, project_target,
-                             validate_committed_target)
+if not __package__:  # Allow running this file directly from outside the repository.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from deploy.panthera.config import RobotConfig
+from deploy.panthera.trajectory import JointMapping, Reservation, SafetyProjector, TrajectoryBuffer
 
 
-def replay(run_dir, acceleration, mode):
+def replay(run_dir, acceleration, mode, robot_config=None):
     params = json.loads((run_dir / 'parameters.json').read_text())
-    args = SimpleNamespace(**params)
+    robot = params.get('robot', params)
+    args = RobotConfig(**{f.name: robot[f.name] for f in fields(RobotConfig) if f.name in robot})
+    original_mode = robot.get('action_smoothing', 'none')
     args.action_smoothing, args.command_acceleration = mode, acceleration
-    limits = yaml.safe_load(Path(args.robot_config).read_text())['robot']['joint_limits']
-    limits = {k: np.asarray(v, dtype=float) for k, v in limits.items()}
+    limits = yaml.safe_load(Path(robot_config or args.robot_config).read_text())['robot']['joint_limits']
+    safety, mapping = SafetyProjector(args, **limits), JointMapping(args)
     rows = [json.loads(line) for line in (run_dir / 'rollout.jsonl').read_text().splitlines()]
     predictions = [r for r in rows if r['event'] == 'prediction' and r['accepted']]
     commands = [r for r in rows if r['event'] == 'command']
     if not commands or not predictions:
         raise ValueError(f'No replayable actions in {run_dir}')
-    # __init__ opens hardware: intentionally bypass it and provide data only.
-    c = RobotControl.__new__(RobotControl)
-    c.args, c.mapping, c.lock = args, JointMapping(args), threading.Lock()
-    c.robot = SimpleNamespace(joint_limits=limits)
-    c.health = lambda: None
-    c.action_buffer = ActionBuffer(args.max_steps)
-    c.last_target = c.mapping.to_sdk(predictions[0]['state'])
-    initial = c.last_target.copy()
-    c.last_command_velocity = np.zeros(6)
+    requests = {r['chunk']: r for r in rows if r['event'] == 'inference_request'}
+    modern = 'sent_sdk' in commands[0]
+    if modern:
+        for row in commands:
+            row.update(sent=mapping.to_policy(row['sent_sdk']), measured=mapping.to_policy(row['measured_sdk']))
+        # The first command issued under each plan follows the retained prefix.
+        from bisect import bisect_left
+        timestamps = [r['host_monotonic_ns'] for r in commands]
+        for pred in predictions:
+            boundary = pred['boundary_ns']
+            pred['boundary'] = (bisect_left(timestamps, boundary) if boundary is not None else
+                                requests[pred['chunk']]['cursor'])
+            pred['origin'] = pred['boundary'] - pred['prefix_len']
+        initial = np.array(requests[predictions[0]['chunk']]['target_sdk'])
+    else:
+        initial = mapping.to_sdk(predictions[0]['state'])
+    now = 0
+    buffer = TrajectoryBuffer(safety, mapping, params.get('session', params)['max_steps'],
+                              len(predictions[0]['actions']), clock=lambda: now)
+    q, v = initial.copy(), np.zeros(6)
     sent, velocities, raw, times = [], [], [], []
-    checked_prefix_steps = 0
+    checked_prefix_steps = installed = 0
+    requested = []
     for command in commands:
-        b = c.action_buffer
-        if command['step'] != b.cursor:
+        if command['step'] != buffer.cursor:
             raise ValueError('Non-contiguous command log')
-        # plan_version records which predictions were installed at each tick.
-        # JSONL event ordering alone is insufficient: commands are queue-drained.
-        while b.version < command['plan_version']:
-            prediction = predictions[b.version]
-            reservation = Reservation(prediction['source_version'], prediction['origin'],
-                                      prediction['boundary'] - prediction['origin'])
-            keep = reservation.boundary - b.cursor
-            if keep < 0:
-                raise ValueError('Recorded prediction cannot be installed at this cursor')
-            before, before_v = b.effective[:keep].copy(), b.velocities[:keep].copy()
+        now = buffer.cursor * buffer.period_ns
+        while installed < command['plan_version']:
+            prediction = predictions[installed]
+            keep = prediction['boundary'] - buffer.cursor
+            if not 0 <= keep <= len(buffer.points):
+                raise ValueError('Invalid recorded reservation boundary')
+            prefix = prediction['boundary'] - prediction['origin']
+            boundary = now + keep * buffer.period_ns
+            reservation = Reservation(buffer.version, boundary - prefix*buffer.period_ns,
+                                      boundary, prefix, np.empty((0, 7)))
+            before = list(buffer.points)[:keep]
             start = time.perf_counter()
-            accepted = c.install_prediction(reservation, prediction['actions'])
-            times.append(time.perf_counter() - start)
-            if not accepted:
+            if not buffer.install(reservation, prediction['actions'], q, v, next_tick=now):
                 raise AssertionError('Recorded accepted prediction was rejected')
-            np.testing.assert_array_equal(b.effective[:keep], before)
-            np.testing.assert_array_equal(b.velocities[:keep], before_v)
+            times.append(time.perf_counter() - start)
+            for old, new in zip(before, buffer.points):
+                np.testing.assert_array_equal(old[1], new[1])
+                np.testing.assert_array_equal(old[2], new[2])
             checked_prefix_steps += keep
-        requested, effective, velocity = b.peek()
-        np.testing.assert_allclose(requested, command['requested'], atol=1e-12, rtol=0)
-        target = c.mapping.to_sdk(effective)
-        # Ideal feedback validates the command path. Historical feedback belongs
-        # to the old trajectory and is reported separately, not a plant model.
-        validate_committed_target(target, velocity, c.last_target, c.last_command_velocity,
-                                  c.last_target, args, limits['lower'], limits['upper'])
-        b.advance(c.mapping.to_policy(target))
-        c.last_target, c.last_command_velocity = target, velocity.copy()
-        sent.append(effective)
-        velocities.append(velocity)
-        raw.append(requested)
-    # Exercise the normal-stop projection from the final nonzero command speed.
+            requested = requested[:keep] + prediction['actions'][prefix:]
+            installed += 1
+        action = requested.pop(0)
+        if 'requested' in command:
+            np.testing.assert_allclose(action, command['requested'], atol=1e-12, rtol=0)
+        q, v = buffer.step(now, q, v, q)
+        sent.append(mapping.to_policy(q))
+        velocities.append(v)
+        raw.append(action)
     brake = []
-    if mode == 'acceleration':
-        for _ in range(int(np.ceil(args.command_velocity * args.control_hz / acceleration)) + 2):
-            if np.max(abs(c.last_command_velocity)) < 1e-10:
-                break
-            target, velocity = project_target(c.last_target, c.last_target, c.last_command_velocity,
-                                               args, limits['lower'], limits['upper'])
-            validate_committed_target(target, velocity, c.last_target, c.last_command_velocity,
-                                      c.last_target, args, limits['lower'], limits['upper'])
-            c.last_target, c.last_command_velocity = target, velocity
-            brake.append(dict(position_sdk=target.tolist(), velocity_sdk=velocity.tolist()))
-        assert np.max(abs(c.last_command_velocity)) < 1e-10
+    while max(abs(v)) > 1e-10:
+        next_q, next_v = safety.brake(q, v)
+        safety.validate(next_q, next_v, q, v, q)
+        q, v = next_q, next_v
+        brake.append(dict(position_sdk=q.tolist(), velocity_sdk=v.tolist()))
     sent, velocities, raw = map(np.asarray, (sent, velocities, raw))
     original = np.array([r['sent'] for r in commands])
     measured = np.array([r['measured'] for r in commands])
-    if mode == 'none':
+    if mode == original_mode and not modern:
         np.testing.assert_allclose(sent, original, atol=1e-9, rtol=0)
     accelerations = np.diff(np.vstack((np.zeros(6), velocities)), axis=0) * args.control_hz
     reversal = ((velocities[1:] * velocities[:-1] < 0)
@@ -101,11 +107,11 @@ def replay(run_dir, acceleration, mode):
     deviation = abs(sent[:, :6] - original[:, :6])
     historical_error = abs(sent[:, :6] - measured[:, :6])
     metrics = dict(mode=mode, acceleration_limit=acceleration, commands=len(commands),
-                   installed_predictions=c.action_buffer.version, checked_prefix_steps=checked_prefix_steps,
+                   installed_predictions=installed, checked_prefix_steps=checked_prefix_steps,
                    max_velocity=float(abs(velocities).max()), max_acceleration=float(abs(accelerations).max()),
                    acceleration_abs_p95=float(np.percentile(abs(accelerations), 95)),
                    abrupt_reversals_per_joint=reversal.sum(axis=0).tolist(),
-                   max_boundary_delta_v=float(abs(accelerations[boundary]).max() / args.control_hz),
+                   max_boundary_delta_v=float(abs(accelerations[boundary]).max(initial=0) / args.control_hz),
                    deviation_from_original_rad=dict(mean=float(deviation.mean()), p95=float(np.percentile(deviation, 95)),
                                                     maximum=float(deviation.max())),
                    historical_feedback_difference_max=float(historical_error.max()),
@@ -123,6 +129,7 @@ def main():
     parser.add_argument('runs', type=Path, nargs='+')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--acceleration', type=float, default=1.5)
+    parser.add_argument('--robot-config', type=Path, help='SDK YAML when the historical path has moved')
     args = parser.parse_args()
     if not np.isfinite(args.acceleration) or args.acceleration <= 0:
         parser.error('acceleration must be positive and finite')
@@ -134,10 +141,10 @@ def main():
         params = json.loads((run / 'parameters.json').read_text())
         for name, path in [('parameters.json', run / 'parameters.json'),
                            ('rollout.jsonl', run / 'rollout.jsonl'),
-                           ('robot_config', Path(params['robot_config']))]:
+                           ('robot_config', args.robot_config or Path(params.get('robot', params)['robot_config']))]:
             entry['input_sha256'][name] = hashlib.sha256(path.read_bytes()).hexdigest()
         for mode in ('none', 'acceleration'):
-            metrics, arrays, brake = replay(run, args.acceleration, mode)
+            metrics, arrays, brake = replay(run, args.acceleration, mode, args.robot_config)
             entry[mode] = metrics
             np.savez_compressed(args.output / f'{run.name}_{mode}.npz', **arrays)
             (args.output / f'{run.name}_{mode}_brake.json').write_text(json.dumps(brake, indent=2))

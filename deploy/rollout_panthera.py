@@ -232,7 +232,11 @@ def worker(config_path):
     with open(config_path) as f:
         args = argparse.Namespace(**json.load(f))
     try:
-        policy = Policy(args, load_model=args.mode != 'check')
+        policy_type = Policy
+        if getattr(args, 'backend', 'pi05') == 'lingbot-v2':
+            from lingbot_panthera import LingBotPantheraPolicy
+            policy_type = LingBotPantheraPolicy
+        policy = policy_type(args, load_model=args.mode != 'check')
         print(json.dumps(dict(ready=policy.info)), file=output)
         for line in sys.stdin:
             request = json.loads(line)
@@ -1057,12 +1061,18 @@ def sdk_serial_ports(motor_config):
 
 def preflight(args):
     import yaml
-    sys.path.insert(0, str(Path(args.sdk_root) / 'panthera_python/scripts'))
-    from Panthera_lib import Panthera  # noqa: F401 - import only, no device access
-    import pyrealsense2  # noqa: F401
+    lingbot = getattr(args, 'backend', 'pi05') == 'lingbot-v2'
+    if not lingbot or args.mode in ('dry-run', 'rollout'):
+        sys.path.insert(0, str(Path(args.sdk_root) / 'panthera_python/scripts'))
+        from Panthera_lib import Panthera  # noqa: F401 - import only, no device access
+        import pyrealsense2  # noqa: F401
 
-    for path in (args.policy_python, args.model_config, args.checkpoint, args.statistics,
-                 args.robot_config, str(Path(args.tokenizer_root) / 'tokenizer/tokenizer.model')):
+    if lingbot:
+        # The native policy loader validates indexed checkpoint directories in the worker.
+        model_files = [Path(args.tokenizer_root) / 'config.json']
+    else:
+        model_files = [args.checkpoint, Path(args.tokenizer_root) / 'tokenizer/tokenizer.model']
+    for path in (args.policy_python, args.model_config, args.statistics, args.robot_config, *model_files):
         if not Path(path).is_file():
             raise FileNotFoundError(path)
     with open(args.robot_config) as f:
@@ -1097,6 +1107,8 @@ def preflight(args):
         raise ValueError('Gripper calibration outside SDK limits')
     if args.head_serial == args.wrist_serial:
         raise ValueError('The two cameras need different serial numbers')
+    if lingbot:
+        return JointMapping(args)  # The configured Panthera transforms validate their statistics.
     with open(args.statistics) as f:
         stats = json.load(f)['private']
     for key in ('proprio', 'action'):
@@ -1317,7 +1329,10 @@ def run(args):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=['check', 'smoke', 'dry-run', 'rollout'], required=True)
-    parser.add_argument('--param-dtype', choices=['checkpoint', 'fp32'], required=True)
+    parser.add_argument('--backend', choices=['pi05', 'lingbot-v2'], default='pi05')
+    parser.add_argument('--moe-backend', choices=['torch', 'triton', 'triton_ordered'],
+                        help='Override the LingBot model config')
+    parser.add_argument('--param-dtype', choices=['checkpoint', 'fp32', 'bf16'], required=True)
     parser.add_argument('--state-source', choices=['previous-target', 'measured'], required=True)
     parser.add_argument('--return-to-zero-on-exit', type=int, choices=[0, 1], default=1)
     parser.add_argument('--return-zero-velocity', type=float, default=0.3)
@@ -1351,6 +1366,11 @@ def parse_args():
     for name in ('max-torque', 'joint-signs', 'joint-offsets'):
         parser.add_argument('--' + name, required=True, type=float, nargs=6)
     args = parser.parse_args()
+    if args.backend == 'pi05' and (args.param_dtype == 'bf16' or args.moe_backend is not None):
+        parser.error('pi05 supports checkpoint/fp32 precision and has no MoE backend')
+    if args.backend == 'lingbot-v2' and (args.rtc_method != 'none' or args.param_dtype == 'checkpoint'
+                                         or args.denoise_steps != 10):
+        parser.error('LingBot V2 requires RTC none, bf16/fp32 precision, and 10 denoising steps')
     exceptions = {'seed', 'save_observations', 'gripper_closed', 'gripper_open',
                   'recording_video_crf', 'return_to_zero_on_exit', 'rtc_delay_steps',
                   'rtc_margin_steps', 'rtc_use_vjp'}

@@ -22,14 +22,15 @@ from typing import Any
 import numpy as np
 
 from .zmq_protocol import (decode_frame, decode_header, empty_payload,
-                           encode_frame, encode_header)
+                           encode_frame, encode_header, rtc_metadata)
 
 
 @dataclass
 class _PendingPrediction:
     route: tuple[bytes, ...]
     request_id: str
-    policy_seed: int
+    policy_seed: int | None
+    rtc: dict | None
     unnorm_key: str
     payload: bytes
     deadline: float
@@ -210,10 +211,13 @@ class FluxVLAInferenceServer:
         unnorm_key = header.get('unnorm_key', '')
         if not isinstance(unnorm_key, str):
             raise TypeError('header.unnorm_key must be a string')
+        seed_key = 'seed' if header.get('seed') is not None else 'policy_seed'
+        seed = _required_int(header, seed_key) if header.get(seed_key) is not None else None
         pending = _PendingPrediction(
             route=route,
             request_id=request_id,
-            policy_seed=_required_int(header, 'policy_seed'),
+            policy_seed=seed,
+            rtc=header.get('rtc'),
             unnorm_key=unnorm_key,
             payload=payload,
             deadline=time.monotonic() + timeout_s,
@@ -356,6 +360,7 @@ class FluxVLAInferenceServer:
                 worker,
                 request_id=request_id,
                 policy_seed=pending.policy_seed,
+                rtc=pending.rtc,
                 unnorm_key=pending.unnorm_key,
                 payload=pending.payload,
             )
@@ -536,12 +541,14 @@ def run_model_worker(config_path: str,
             observation = decode_frame(payload)
             if not isinstance(observation, Mapping):
                 raise TypeError('prediction payload must be a mapping')
-            seed = _required_int(header, 'policy_seed')
-            random.seed(seed)
-            np.random.seed(seed % 2**32)
+            seed = header.get('policy_seed')
+            rtc = header.get('rtc')
+            if seed is not None:
+                random.seed(seed)
+                np.random.seed(seed % 2**32)
             actions, inference_time_s = runner.predict_action(
                 observation, unnorm_key=str(header.get('unnorm_key', '')),
-                seed=seed, stateless=True)
+                seed=seed, stateless=True, **({'rtc': rtc} if rtc else {}))
             actions = np.asarray(actions, dtype=np.float32)
             if actions.ndim == 3 and actions.shape[0] == 1:
                 actions = actions[0]
@@ -555,6 +562,7 @@ def run_model_worker(config_path: str,
                     **common,
                     request_id=request_id,
                     inference_time_s=float(inference_time_s),
+                    **rtc_metadata(rtc),
                 ),
                 encode_frame({'actions': actions}),
             ])

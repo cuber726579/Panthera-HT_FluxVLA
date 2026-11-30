@@ -14,10 +14,14 @@ message Observation {
 message PredictActionRequest {
     Observation obs     = 1;
     string unnorm_key   = 2;
+    optional int64 seed = 3;
+    bytes rtc = 4;  // optional msgpack RTC dictionary, same schema as the REP endpoint
 }
 
 message PredictActionResponse {
     bytes  action_data  = 1;   // numpy .npy serialized action tensor
     double infer_time   = 2;   // server-side inference time (seconds)
     string error        = 3;   // non-empty on failure
+    string rtc_method   = 4;
+    uint32 rtc_prefix_len = 5;
 }

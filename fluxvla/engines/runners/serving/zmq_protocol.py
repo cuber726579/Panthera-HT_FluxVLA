@@ -10,6 +10,12 @@ import numpy as np
 PROTOCOL_VERSION = 1
 
 
+def rtc_metadata(rtc):
+    if not rtc or not rtc.get('prefix_len') or rtc.get('config', {}).get('method', 'none') == 'none':
+        return dict(rtc_method='none', rtc_prefix_len=0)
+    return dict(rtc_method=rtc['config']['method'], rtc_prefix_len=int(rtc['prefix_len']))
+
+
 def encode_frame(value: Any) -> bytes:
     import msgpack
     return msgpack.packb(value, default=_encode, use_bin_type=True)

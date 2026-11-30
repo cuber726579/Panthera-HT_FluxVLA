@@ -24,7 +24,7 @@ def parse_args():
     parser.add_argument('--port', type=int, default=5555)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument(
-        '--dtype', choices=['bf16', 'fp16', 'fp32'],
+        '--dtype', choices=['bf16', 'fp16', 'fp32', 'checkpoint'],
         help="Override the selected section's mixed_precision_dtype")
     parser.add_argument(
         '--dataset-key',

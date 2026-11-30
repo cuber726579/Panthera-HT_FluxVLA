@@ -20,6 +20,7 @@ import numpy as np
 import torch
 import zmq
 
+from .zmq_protocol import rtc_metadata
 from .policy import InferencePolicy, _as_numpy
 from .serializers import (FORMAT_PROTOBUF, MsgSerializer, ObsSerializer,
                           decode_predict_request, detect_format,
@@ -71,7 +72,7 @@ class PolicyServer:
         self.running = True
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REP)
-        self.socket.bind('tcp://{}:{}'.format(host, port))
+        self.socket.bind(host if host.startswith('ipc://') else f'tcp://{host}:{port}')
         self._endpoints: dict[str, EndpointHandler] = {}
 
         self.register_endpoint('ping', self._handle_ping, requires_input=False)
@@ -150,7 +151,7 @@ class PolicyServer:
             message: Raw bytes whose first byte is ``FORMAT_PROTOBUF``.
         """
         try:
-            _, obs, unnorm_key = decode_predict_request(message)
+            _, obs, unnorm_key, rtc, seed = decode_predict_request(message, include_options=True)
             handler = self._endpoints.get('predict_action')
             if handler is None:
                 resp = encode_predict_response(
@@ -162,13 +163,14 @@ class PolicyServer:
                 result = handler.handler(
                     obs_data=None,
                     unnorm_key=unnorm_key,
-                    _obs_dict=obs,
+                    _obs_dict=obs, rtc=rtc, seed=seed,
                     _wire_format=FORMAT_PROTOBUF)
                 resp = encode_predict_response(
                     result.get('action_data', b''),
                     result.get('infer_time', 0.0),
                     FORMAT_PROTOBUF,
-                    error=result.get('error', ''))
+                    error=result.get('error', ''), rtc_method=result.get('rtc_method', 'none'),
+                    rtc_prefix_len=result.get('rtc_prefix_len', 0))
             self.socket.send(resp)
         except Exception as e:
             print(f'Error in protobuf handler: {e}')
@@ -225,13 +227,15 @@ def create_policy_server(policy, host, port) -> PolicyServer:
 
     def predict_action(obs_data: bytes = None,
                        unnorm_key: str = '',
+                       rtc: dict | None = None,
+                       seed: int | None = None,
                        _obs_dict: dict = None,
                        _wire_format: int = 0) -> dict:
         nonlocal total_requests, total_infer_time
 
         obs = _obs_dict if _obs_dict is not None else \
             ObsSerializer.from_bytes(obs_data)
-        actions, infer_time = policy.predict_action(obs, unnorm_key=unnorm_key)
+        actions, infer_time = policy.predict_action(obs, unnorm_key=unnorm_key, rtc=rtc, seed=seed)
         action_bytes = serialize_actions(actions)
 
         with lock:
@@ -248,7 +252,7 @@ def create_policy_server(policy, host, port) -> PolicyServer:
                 'avg_infer={:.1f}ms'.format(avg * 1000),
                 flush=True)
 
-        return {'action_data': action_bytes, 'infer_time': infer_time}
+        return {'action_data': action_bytes, 'infer_time': infer_time, **rtc_metadata(rtc)}
 
     def reset() -> dict:
         return {'status': 'ok'}

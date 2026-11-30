@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -81,16 +81,22 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
         return factory(section, Path(ckpt_path).expanduser().resolve(strict=True), device)
     cast_model = section.get('enable_model_dtype_cast', False)
     default_dtype = section.get('mixed_precision_dtype', 'bf16') if cast_model else 'bf16'
-    dtype = str_to_dtype(dtype_name or default_dtype)
+    preserve_checkpoint = section.get('param_dtype') == 'checkpoint' or dtype_name == 'checkpoint'
+    if preserve_checkpoint:
+        cast_model = False
+    dtype = str_to_dtype(default_dtype if dtype_name == 'checkpoint' else dtype_name or default_dtype)
     device = torch.device(device)
     if device.type == 'cuda' and device.index is not None:
         torch.cuda.set_device(device)
 
     print('[serve] Building VLA model from config ...')
-    if hasattr(cfg, 'inference_model'):
-        vla = build_vla_from_cfg(cfg.inference_model)
-    else:
-        vla = build_vla_from_cfg(cfg.model)
+    model_cfg = cfg.get('inference_model', cfg.get('model'))
+    construction = nullcontext()
+    if preserve_checkpoint:
+        from accelerate import init_empty_weights
+        construction = init_empty_weights(include_buffers=False)
+    with construction:
+        vla = build_vla_from_cfg(model_cfg)
 
     ckpt_path = Path(ckpt_path).expanduser().resolve()
     validate_eval_checkpoint(ckpt_path)
@@ -98,7 +104,9 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
     metadata = dict(checkpoint_dir=str(ckpt_path), model=type(vla).__name__,
                     config_path=str(Path(cfg.filename).resolve()))
     if ckpt_path.is_dir():
-        report = load_sharded_checkpoint(vla, ckpt_path)
+        # Place meta-initialized weights shard by shard to limit host RAM.
+        report = load_sharded_checkpoint(vla, ckpt_path, device=device,
+                                         dtype=dtype if cast_model else None)
         metadata.update(
             shards=len(report),
             loaded_tensors=sum(shard['loaded'] for shard in report.values()),
@@ -110,7 +118,10 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
             checkpoint = torch.load(ckpt_path, map_location='cpu')
         if isinstance(checkpoint, dict) and 'model' in checkpoint:
             checkpoint = checkpoint['model']
-        load_single_checkpoint(vla, checkpoint)
+        if preserve_checkpoint:
+            vla.load_state_dict(checkpoint, strict=True, assign=True)
+        else:
+            load_single_checkpoint(vla, checkpoint)
         del checkpoint
 
     default_stats = str(ckpt_path.parent.parent / 'dataset_statistics.json')
@@ -160,7 +171,7 @@ class InferencePolicy:
     def __init__(self, vla, dataset, denormalize_action, task_suite_name,
                  device, mixed_precision_dtype, model_dtype, metadata):
         self.device = torch.device(device)
-        self.vla = vla.eval().to(device=self.device, dtype=model_dtype)
+        self.vla = vla.eval().requires_grad_(False).to(device=self.device, dtype=model_dtype)
         self.dataset = dataset
         self.denormalize_action = denormalize_action
         self.task_suite_name = task_suite_name
@@ -172,7 +183,22 @@ class InferencePolicy:
             if param.is_floating_point()
         })
 
-    def predict_action(self, obs, unnorm_key='', *, seed=None, stateless=False):
+    def predict_action(self, obs, unnorm_key='', *, seed=None, stateless=False, rtc=None):
+        if rtc is not None:
+            method = rtc.get('config', {}).get('method', 'none')
+            prefix = rtc.get('prefix_len', 0)
+            if method == 'none' or prefix == 0:
+                rtc = None
+            elif method not in ('prefix', 'guidance') or type(prefix) is not int or not 0 < prefix <= len(rtc['actions']):
+                raise ValueError('Invalid RTC method or prefix length')
+        # VJP must also materialize ordinary (non-inference) dataset inputs,
+        # since autograd saves some of them for the denoiser's backward pass.
+        use_vjp = bool(rtc and rtc['config'].get('use_vjp'))
+        context = torch.inference_mode(False) if use_vjp else nullcontext()
+        with context:
+            return self._predict(obs, unnorm_key, seed, stateless, rtc)
+
+    def _predict(self, obs, unnorm_key, seed, stateless, rtc):
         if seed is None:
             seed = obs.get('rng_seed')
         denormalize_context = {}
@@ -203,13 +229,22 @@ class InferencePolicy:
             self.device.type == 'cuda'
             and self.mixed_precision_dtype in {torch.bfloat16, torch.float16})
         with torch.no_grad(), torch.autocast(
-                self.device.type,
-                dtype=self.mixed_precision_dtype,
-                enabled=autocast_enabled):
+                self.device.type, dtype=self.mixed_precision_dtype, enabled=autocast_enabled):
             for k, v in batch.items():
                 if isinstance(v, torch.Tensor):
                     dtype = self.model_dtype if v.is_floating_point() else None
                     batch[k] = v.to(device=self.device, dtype=dtype)
+            if rtc is not None:
+                decoder = self.denormalize_action
+                if getattr(decoder, 'rtc_state_space', 'model') == 'raw':
+                    previous = decoder.normalize_actions(
+                        rtc['actions'], denormalize_context.get('state'),
+                        max_action_dim=self.vla.max_action_dim)
+                else:
+                    previous = decoder.normalize_actions(
+                        rtc['actions'], _as_numpy(batch['states'][0]))
+                batch.update(prev_actions=previous.to(self.device),
+                             prefix_len=rtc['prefix_len'], rtc_config=rtc['config'])
             with _request_rng(seed, self.device):
                 actions = self.vla.predict_action(**batch)
         infer_time = time.perf_counter() - t0

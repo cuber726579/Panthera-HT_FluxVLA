@@ -59,6 +59,8 @@ timm==0.9.10
 wandb==0.21.0
 cloudpickle==3.1.2
 jsonlines==4.0.0
+msgpack==1.2.4
+pyzmq==27.3.0
 
 # Images, video, RealSense and checkpoint downloads
 pyrealsense2==2.58.4.10922

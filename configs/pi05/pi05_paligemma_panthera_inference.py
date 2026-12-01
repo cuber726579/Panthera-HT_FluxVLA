@@ -26,10 +26,11 @@ model = dict(
     max_action_dim=32,
     n_action_steps=50,
 )
-inference_model = model.copy()
+inference_model = dict(**model, pretrained_name_or_path=None)
 
 inference = dict(
     type='PantheraInferenceRunner',
+    param_dtype='checkpoint',
     keep_params_fp32=True,
     mixed_precision_dtype='bf16',
     seed=7,
@@ -58,7 +59,7 @@ inference = dict(
                 max_len=200,
                 # sentencepiece tokenizer shipped with the checkpoint; needs
                 # <model_path>/tokenizer/tokenizer.model
-                model_path='checkpoints/openpi_panthera_15000',
+                model_path='checkpoints/pi05-lora-15000step',
                 tokenizer=dict(type='PaligemmaTokenizer')),
             dict(type='PadStatesAndActions', model_action_dim=32),
             # OpenPI `resize_with_pad`: keep the 4:3 aspect, center pad to

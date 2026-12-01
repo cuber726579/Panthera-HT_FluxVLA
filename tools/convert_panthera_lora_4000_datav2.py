@@ -69,8 +69,8 @@ INFERENCE_CONFIG = (
     ROOT / 'configs/pi05/pi05_panthera_lora_4000_datav2_inference.py')
 # The async preset is the reference rollout; the plain preset is the sync
 # baseline used for A/B comparison against it.
-DEPLOY_PRESET = 'deploy/config/openpi_panthera_4000_datav2_async.yaml'
-DEPLOY_SYNC_PRESET = 'deploy/config/openpi_panthera_4000_datav2.yaml'
+DEPLOY_PRESET = 'deploy/configs/openpi_panthera_4000_datav2_async.yaml'
+DEPLOY_SYNC_PRESET = 'deploy/configs/openpi_panthera_4000_datav2.yaml'
 DEPLOY_PRESETS = (DEPLOY_PRESET, DEPLOY_SYNC_PRESET)
 # Every Panthera bundle ships the same PaliGemma tokenizer; the 6000 bundle is a
 # verified local copy and serves as the reference.
@@ -282,7 +282,7 @@ def merge_weights(torch, header, mapping, lora_targets, scale):
 
 
 def check_strict_load(torch, weights):
-    """Mirror deploy/rollout_panthera.py: init_empty_weights + strict assign load."""
+    """Mirror the original Panthera loader: init_empty_weights + strict assign load."""
     from accelerate import init_empty_weights
     from mmengine import Config
     from fluxvla.engines import build_vla_from_cfg
@@ -634,19 +634,19 @@ LoRA rank {LORA_RANK} / alpha {LORA_ALPHA}，共 {merge['merged_layers']} 个线
 ## 用法
 
 ```bash
-# smoke 不打开硬件与相机（async 参考预设，RTC prefix + 加速度平滑）
-/home/sunteng/miniconda3/envs/fluxvla/bin/python deploy/launch_panthera.py smoke \\
+# 静态检查转换包对应的部署预设（async 参考预设，RTC prefix + 加速度平滑）
+bash deploy/scripts/panthera.sh check \\
   --config {DEPLOY_PRESET}
 
 # 同步基线预设（每块执行 25 步、关闭 RTC），用于与 async 预设做 A/B 对照
-/home/sunteng/miniconda3/envs/fluxvla/bin/python deploy/launch_panthera.py smoke \\
+bash deploy/scripts/panthera.sh check \\
   --config {DEPLOY_SYNC_PRESET}
 ```
 
 ## 未做的验证
 
 本机没有 NVIDIA 驱动（`nvidia-smi` 失败），只做了离线校验：按
-`deploy/rollout_panthera.py` 的调用序列做 strict 加载、逐张量数值一致、有限性、
+原 Panthera 加载器 的调用序列做 strict 加载、逐张量数值一致、有限性、
 未改动张量与源文件逐 bit 相同、tokenizer 与统计量一致性。CUDA 前向、OpenPI 与
 FluxVLA 的数值对照、仿真/实机成功率均未评估。
 """

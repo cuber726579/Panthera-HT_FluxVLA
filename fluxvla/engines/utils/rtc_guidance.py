@@ -110,7 +110,8 @@ def apply_rtc_guidance(x_t,
                        prefix_weights,
                        t,
                        max_guidance_weight,
-                       use_vjp=False):
+                       use_vjp=False,
+                       action_mask=None):
     """Correct velocity to align prefix with prev_actions.
 
     Args:
@@ -123,6 +124,7 @@ def apply_rtc_guidance(x_t,
         max_guidance_weight: Upper bound for guidance weight.
         use_vjp: If True, backprop error through denoiser Jacobian
             (more accurate, ~2-3x slower).
+        action_mask: Optional [B, 1, D] mask selecting observed target channels.
     """
     eps = 1e-6
     one_minus_t = max(1.0 - t, eps)
@@ -135,6 +137,8 @@ def apply_rtc_guidance(x_t,
             return torch.zeros_like(x_1)
 
         error_actual = (prev_actions - x_1[:, :L_prev, :]) * w[:, :L_prev, :]
+        if action_mask is not None:
+            error_actual = error_actual * action_mask
         error_full = torch.zeros_like(x_1)
         error_full[:, :L_prev, :] = error_actual
         return error_full

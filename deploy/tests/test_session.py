@@ -1,0 +1,238 @@
+"""Drive two complete episodes through the real client, cameras and spawned servo."""
+from dataclasses import replace
+import io
+import json
+import threading
+import time
+from unittest.mock import patch
+
+import msgpack
+import numpy as np
+import pytest
+import zmq
+
+from deploy.panthera.config import DeployConfig
+from deploy.panthera.policy_client import PolicyClient, local_endpoint
+from deploy.panthera.runner import run
+from deploy.panthera.trajectory import DelayBudget
+
+
+class Loopback:
+    def __init__(self, config, reported_checkpoint=None, on_predict=None):
+        self.config = config
+        self.checkpoint = reported_checkpoint or config.policy.checkpoint
+        self.context = zmq.Context()
+        self.socket = self.context.socket(zmq.REP)
+        port = self.socket.bind_to_random_port('tcp://127.0.0.1')
+        config.policy.endpoint = f'tcp://127.0.0.1:{port}'
+        self.stop = threading.Event()
+        self.requests = []
+        self.on_predict = on_predict
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stop.is_set():
+            if not self.socket.poll(50):
+                continue
+            request = msgpack.unpackb(self.socket.recv(), raw=False)
+            if request['endpoint'] == 'get_status':
+                response = dict(status='ready', model=self.config.policy.model,
+                                checkpoint_dir=self.checkpoint)
+            else:
+                data = request['data']
+                rtc = data['rtc']
+                obs = msgpack.unpackb(data['obs_data'], raw=False)
+                self.requests.append((obs, rtc, data['seed']))
+                if self.on_predict is not None:
+                    self.on_predict(rtc)
+                else:
+                    # Miss the first episode's second prediction, independently of warmup count.
+                    late = data['seed'] == self.config.session.seed + 1
+                    time.sleep(.24 if late else .01)
+                actions = np.tile([.1]*6+[.7], (self.config.trajectory.horizon, 1))
+                buf = io.BytesIO()
+                np.save(buf, actions)
+                response = dict(action_data=buf.getvalue(), infer_time=.01,
+                                rtc_method=rtc['config']['method'] if rtc else 'none',
+                                rtc_prefix_len=rtc['prefix_len'] if rtc else 0)
+            self.socket.send(msgpack.packb(response, use_bin_type=True))
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.socket.close()
+        self.context.term()
+
+
+@pytest.mark.parametrize('method,return_to_zero', [('prefix', True), ('guidance', True), ('none', True),
+                                                  ('prefix', False)])
+def test_session_dry_run(tmp_path, method, return_to_zero):
+    cfg = DeployConfig.load(overrides=['robot.simulated=true', 'cameras.simulated=true',
+        f'robot.return_to_zero_on_exit={int(return_to_zero)}',
+        'cameras.camera_width=32', 'cameras.camera_height=24', 'cameras.camera_warmup_frames=1',
+        'trajectory.rtc_initial_delay_s=0.04', 'trajectory.execute_steps=3', 'trajectory.horizon=14',
+        f'trajectory.rtc_method={method}', 'session.max_steps=23', f'recorder.log_root={tmp_path}'])
+    if method == 'none':
+        cfg.trajectory.inference_mode = 'sync'
+    server = Loopback(cfg)
+    try:
+        with patch('builtins.input', side_effect=['new instruction', 'q']):
+            run('dry-run', cfg, interactive=True)
+    finally:
+        server.close()
+    episodes = sorted(tmp_path.iterdir())
+    assert len(episodes) == 2
+    for directory in episodes:
+        rows = [json.loads(line) for line in (directory/'rollout.jsonl').read_text().splitlines()]
+        commands = [r for r in rows if r['event'] == 'command']
+        assert [r['step'] for r in commands] == list(range(cfg.session.max_steps))
+        assert list((directory/'observations').glob('*.npz'))
+        for key in ('cam_high', 'cam_left_wrist'):
+            assert (directory/key/'video.mp4').stat().st_size > 0
+            assert (directory/key/'frames.jsonl').stat().st_size
+    if method != 'none':
+        assert any(rtc and rtc['config']['method'] == method for _, rtc, seed in server.requests if seed != 0)
+        first = [json.loads(l) for l in (episodes[0]/'rollout.jsonl').read_text().splitlines()]
+        preds = [r for r in first if r['event'] == 'prediction']
+        assert any(not r['accepted'] for r in preds)
+        assert any(r['accepted'] and r['prefix_len'] == 0 for r in preds[2:])
+    assert server.requests[-1][0]['task_description'] == 'new instruction'
+    warmup = [rtc for _, rtc, seed in server.requests if seed == 0]
+    assert len(warmup) == cfg.policy.warmup_runs + 1 + (method != 'none')
+    assert warmup[0] is None
+    assert all((rtc['config']['method'] if rtc else 'none') == method for rtc in warmup[1:])
+
+
+@pytest.mark.parametrize('method,vjp', [('none', False), ('prefix', False),
+                                        ('guidance', False), ('guidance', True)])
+def test_warmup_budget_excludes_first_request_on_each_path(method, vjp):
+    from deploy.panthera.runner import _rtc_request
+
+    cfg = DeployConfig.load(overrides=['trajectory.rtc_initial_delay_s=0.55', f'trajectory.rtc_method={method}',
+                                       f'trajectory.rtc_use_vjp={int(vjp)}'])
+    now = 0.
+    seen = []
+
+    def advance_clock(rtc):
+        nonlocal now
+        path = (rtc['config']['method'], rtc['config']['use_vjp']) if rtc else ('none', False)
+        now += .35 if path in seen else 1.8
+        seen.append(path)
+
+    server = Loopback(cfg, on_predict=advance_clock)
+    try:
+        client = PolicyClient(cfg.policy)
+        try:
+            actions = np.zeros((50, 7), dtype=np.float32)
+            rtc = _rtc_request(cfg.trajectory, actions, 10)
+            with patch('deploy.panthera.policy_client.time') as clock:
+                clock.monotonic.side_effect = lambda: now
+                samples = client.warmup({'qpos': actions[0]}, runs=2, rtc=rtc)
+        finally:
+            client.close()
+    finally:
+        server.close()
+    cold_paths = [('none', False)] + ([(method, vjp)] if method != 'none' else [])
+    assert seen == cold_paths + [(method, vjp)] * 2
+    if rtc is not None:
+        wire = server.requests[1][1]
+        assert wire['prefix_len'] == 10
+        assert wire['config']['decay_end'] == 10 + cfg.trajectory.rtc_decay_steps
+        assert wire['config']['max_guidance_weight'] == cfg.trajectory.rtc_guidance_weight
+    assert samples == pytest.approx([.35, .35])
+    t = cfg.trajectory
+    budget = DelayBudget(cfg.robot.control_hz, t.rtc_initial_delay_s, t.rtc_margin_steps, horizon=t.horizon)
+    assert budget.steps() == 19  # LingBot 30k's initial estimate before any samples.
+    for sample in samples:
+        budget.observe(sample)
+    assert budget.steps() == 13
+
+
+@pytest.mark.parametrize('return_home,exit_input', [(True, 'q'), (False, 'quit'),
+                                                     (True, KeyboardInterrupt), (False, EOFError)])
+def test_interactive_resets_before_operator_prompt(return_home, exit_input):
+    cfg = DeployConfig.load(overrides=[f'robot.return_to_zero_on_exit={int(return_home)}'])
+    original = cfg.session.instruction
+    events = []
+    answers = iter(['', 'new instruction', exit_input])
+
+    def episode(*args):
+        events.append(('episode', cfg.session.instruction))
+        if sum(isinstance(event, tuple) for event in events) == 2:
+            raise KeyboardInterrupt
+
+    def prompt(_):
+        events.append('prompt')
+        answer = next(answers)
+        if isinstance(answer, type):
+            raise answer
+        return answer
+
+    with patch('deploy.panthera.runner.run_episode', side_effect=episode), patch('deploy.panthera.policy_client.PolicyClient') as client, \
+            patch('deploy.panthera.runner.Cameras'), patch('deploy.panthera.robot.RobotProcess') as robot, \
+            patch('deploy.panthera.recorder.Recorder') as recorder, patch('builtins.input', side_effect=prompt):
+        client.return_value.action_horizon = cfg.trajectory.horizon
+        client.return_value.cancel_pending.side_effect = lambda: events.append('cancel')
+        robot.return_value.home.side_effect = lambda: events.append('home')
+        robot.return_value.hold.side_effect = lambda: events.append('hold')
+        robot.return_value.drain_events.side_effect = lambda: [dict(event='last command')]
+        recorder.return_value.event.side_effect = lambda event: events.append(event)
+        recorder.return_value.close.side_effect = lambda: events.append('flush')
+        run('dry-run', cfg, interactive=True)
+        robot.return_value.close.assert_any_call(return_to_zero=False)
+    expected = []
+    for instruction in [original, original, 'new instruction']:
+        expected.extend([('episode', instruction), 'cancel', 'home' if return_home else 'hold',
+                         'last command', 'flush', 'prompt'])
+    assert events == expected
+
+
+def test_compress_cancel_and_wrong_identity():
+    cfg = DeployConfig.load()
+    server = Loopback(cfg)
+    try:
+        with pytest.raises(ValueError, match='identity'):
+            PolicyClient(replace(cfg.policy, model='wrong'))
+        client = PolicyClient(replace(cfg.policy, compress=True))
+        try:
+            obs = {'cam_high': np.zeros((32, 32, 3), np.uint8)}
+            client.submit(obs, seed=10)
+            client.cancel_pending()
+            ident = client.submit(obs, seed=11)
+            deadline = time.monotonic()+2
+            while (result := client.poll()) is None:
+                assert time.monotonic() < deadline
+                time.sleep(.005)
+            assert result['request_id'] == ident
+            assert server.requests[-1][0]['cam_high']['__jpeg__']
+            assert server.requests[-1][2] == 11
+        finally:
+            client.close()
+    finally:
+        server.close()
+    assert all(local_endpoint(x) for x in ('tcp://127.0.0.1:2', 'tcp://localhost:2', 'ipc:///tmp/a'))
+    assert not local_endpoint('tcp://gpu.example:5555')
+
+
+@pytest.mark.parametrize('client_path,server_path,accepted', [
+    ('pi05-lora-15000step/model.safetensors', 'pi05-lora-15000step/model.safetensors', True),
+    ('global_step_15000/hf_ckpt', 'global_step_15000/hf_ckpt', True),
+    ('lingbot_panthera_action-expert-only/30k', 'lingbot_panthera_action-expert-only/30k', True),
+    ('15k/model.safetensors', '30k/model.safetensors', False),
+    ('global_step_15000/hf_ckpt', 'global_step_30000/hf_ckpt', False),
+    ('15k/hf_ckpt/model.safetensors', '30k/hf_ckpt/model.safetensors', False),
+    ('checkpoints/model.safetensors', 'checkpoints/model.safetensors', False),
+])
+def test_remote_checkpoint_identity_over_loopback(client_path, server_path, accepted):
+    cfg = DeployConfig.load(overrides=['policy.checkpoint=/home/robot/' + client_path])
+    server = Loopback(cfg, '/data/gpu/' + server_path)
+    try:
+        if accepted:
+            client = PolicyClient(cfg.policy)
+            client.close()
+        else:
+            with pytest.raises(ValueError, match='identity'):
+                PolicyClient(cfg.policy)
+    finally:
+        server.close()

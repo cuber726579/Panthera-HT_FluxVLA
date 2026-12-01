@@ -51,7 +51,7 @@ SOURCE = ROOT / 'checkpoints/openpi_panthera_30000_a100'
 STEP = 30000
 WEIGHTS = 'model_fluxvla.safetensors'
 INFERENCE_CONFIG = ROOT / 'configs/pi05/pi05_panthera_lora_30000_inference.py'
-DEPLOY_PRESET = 'deploy/config/openpi_panthera_30000_a100_async.yaml'
+DEPLOY_PRESET = 'deploy/configs/openpi_panthera_30000_a100_async.yaml'
 # Every Panthera bundle ships the same PaliGemma tokenizer; the 6000 bundle is a
 # verified local copy and serves as the reference.
 TOKENIZER = (
@@ -246,7 +246,7 @@ def merge_weights(torch, header, mapping, lora_targets, scale):
 
 
 def check_strict_load(torch, weights):
-    """Mirror deploy/rollout_panthera.py: init_empty_weights + strict assign load."""
+    """Mirror the original Panthera loader: init_empty_weights + strict assign load."""
     from accelerate import init_empty_weights
     from mmengine import Config
     from fluxvla.engines import build_vla_from_cfg
@@ -562,14 +562,14 @@ all-False 配置，那个 checkpoint 的训练约定不同。
 ## 用法
 
 ```bash
-# smoke 不打开硬件与相机
-/home/sunteng/miniconda3/envs/fluxvla/bin/python deploy/launch_panthera.py smoke \\
+# 静态检查转换包对应的部署预设
+bash deploy/scripts/panthera.sh check \\
   --config {DEPLOY_PRESET}
 ```
 
 ## 未做的验证
 
-本机没有 NVIDIA 驱动（`nvidia-smi` 失败），只做了离线校验：按 `deploy/rollout_panthera.py`
+本机没有 NVIDIA 驱动（`nvidia-smi` 失败），只做了离线校验：按 原 Panthera 加载器
 的调用序列做 strict 加载、逐张量数值一致、有限性、未改动张量与源文件逐 bit 相同、tokenizer
 与统计量一致性。CUDA 前向、OpenPI 与 FluxVLA 的数值对照、仿真/实机成功率均未评估。
 """

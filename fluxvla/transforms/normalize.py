@@ -382,6 +382,30 @@ class DenormalizeDeltaAction(DenormalizePrivateAction):
         if self.delta_action_mask.ndim != 1:
             raise ValueError('delta_action_mask must be one-dimensional')
 
+    rtc_state_space = 'raw'
+
+    def normalize_actions(self, targets, state, *, max_action_dim=None):
+        """Encode absolute commands against the raw state used by the decoder."""
+        width = len(self.delta_action_mask)
+        targets = np.asarray(targets, dtype=np.float32)
+        state = np.asarray(state, dtype=np.float32)
+        if (targets.ndim != 2 or targets.shape[1] != width or state.shape != (width,)
+                or not np.isfinite(targets).all() or not np.isfinite(state).all()):
+            raise ValueError('Invalid absolute RTC targets or raw joint state')
+        stats = self.norm_stats[self.statistic_name]
+        mask = (stats['action'].get('mask') if self.norm_type == 'mean_std'
+                else self.action_norm_mask)
+        normalizer = NormalizeStatesAndActions(
+            normalize_states=False, state_key=None, action_key='action', norm_type=self.norm_type,
+            action_norm_mask=mask, discrete_action_dims=self.discrete_action_dims,
+            discrete_norm_type=self.discrete_norm_type, output_dtype='float32')
+        relative = targets - np.where(self.delta_action_mask, state, np.float32(0))
+        actions = normalizer(dict(states=state, actions=relative, stats=stats))['actions']
+        padding = (width if max_action_dim is None else max_action_dim) - width
+        if padding < 0:
+            raise ValueError('Model action width is smaller than the physical action width')
+        return torch.from_numpy(np.pad(actions, ((0, 0), (0, padding)))[None])
+
     def __call__(self, data: Dict) -> np.ndarray:
         action = np.asarray(super().__call__(data), dtype=np.float32)
         state = data.get('state')

@@ -162,6 +162,7 @@ def encode_predict_request(
     unnorm_key: str,
     fmt: Literal['msgpack', 'protobuf'] = 'msgpack',
     compress: bool = True,
+    *, rtc: dict | None = None, seed: int | None = None,
 ) -> bytes:
     """Encode a predict_action request."""
     if fmt == 'protobuf':
@@ -171,19 +172,25 @@ def encode_predict_request(
         req.obs.CopyFrom(
             ObsSerializerProto.obs_to_proto(obs, compress=compress))
         req.unnorm_key = unnorm_key
+        if seed is not None:
+            req.seed = seed
+        if rtc is not None:
+            req.rtc = MsgSerializer.to_bytes(rtc)
         return bytes([FORMAT_PROTOBUF]) + req.SerializeToString()
 
     payload = ObsSerializer.to_bytes(obs, compress=compress)
-    return msgpack.packb({
+    return MsgSerializer.to_bytes({
         'endpoint': 'predict_action',
         'data': {
             'obs_data': payload,
-            'unnorm_key': unnorm_key
+            'unnorm_key': unnorm_key,
+            **({'seed': seed} if seed is not None else {}),
+            **({'rtc': rtc} if rtc is not None else {}),
         },
     })
 
 
-def decode_predict_request(raw: bytes) -> tuple[int, dict, str]:
+def decode_predict_request(raw: bytes, *, include_options=False):
     """Decode a predict_action request.
 
     Returns:
@@ -196,12 +203,17 @@ def decode_predict_request(raw: bytes) -> tuple[int, dict, str]:
         req = pb.PredictActionRequest()
         req.ParseFromString(raw[1:])
         obs = ObsSerializerProto.obs_from_proto(req.obs)
-        return FORMAT_PROTOBUF, obs, req.unnorm_key
+        values = (FORMAT_PROTOBUF, obs, req.unnorm_key)
+        if include_options:
+            return (*values, MsgSerializer.from_bytes(req.rtc) if req.rtc else None,
+                    req.seed if req.HasField('seed') else None)
+        return values
 
-    parsed = msgpack.unpackb(raw, raw=False)
+    parsed = MsgSerializer.from_bytes(raw)
     data = parsed.get('data', {})
     obs = ObsSerializer.from_bytes(data['obs_data'])
-    return FORMAT_MSGPACK, obs, data.get('unnorm_key', '')
+    values = (FORMAT_MSGPACK, obs, data.get('unnorm_key', ''))
+    return (*values, data.get('rtc'), data.get('seed')) if include_options else values
 
 
 def encode_predict_response(
@@ -209,6 +221,8 @@ def encode_predict_response(
     infer_time: float,
     fmt: int = FORMAT_MSGPACK,
     error: str = '',
+    rtc_method: str = 'none',
+    rtc_prefix_len: int = 0,
 ) -> bytes:
     """Encode a predict_action response."""
     if fmt == FORMAT_PROTOBUF:
@@ -220,13 +234,15 @@ def encode_predict_response(
         else:
             resp.action_data = action_data
             resp.infer_time = infer_time
+            resp.rtc_method = rtc_method
+            resp.rtc_prefix_len = rtc_prefix_len
         return bytes([FORMAT_PROTOBUF]) + resp.SerializeToString()
 
     if error:
         return msgpack.packb({'error': error})
     return msgpack.packb({
         'action_data': action_data,
-        'infer_time': infer_time
+        'infer_time': infer_time, 'rtc_method': rtc_method, 'rtc_prefix_len': rtc_prefix_len
     })
 
 
@@ -245,6 +261,7 @@ def decode_predict_response(
         return {
             'action_data': resp.action_data,
             'infer_time': resp.infer_time,
+            'rtc_method': resp.rtc_method or 'none', 'rtc_prefix_len': resp.rtc_prefix_len,
         }
 
     return msgpack.unpackb(raw, raw=False)

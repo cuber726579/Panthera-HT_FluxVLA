@@ -1,0 +1,325 @@
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+
+from deploy.panthera.cameras import CAMERA_KEYS, Cameras
+from deploy.panthera.config import DeployConfig
+from deploy.panthera.recorder import Recorder
+from deploy.panthera.robot import Health, RobotProcess, SDKBackend, SimulatedBackend, preflight
+
+
+class TracedBackend(SimulatedBackend):
+    """Log stop position for normal and fault shutdown across a real spawn."""
+    def __init__(self, config, dry_run, sdk):
+        super().__init__(config, dry_run, sdk)
+        self.path = Path(os.environ['SIM_TRACE'])
+        self.q = self.initial.copy()
+        self.commands = []
+
+    def send(self, target, velocity, homing):
+        self.q = target.copy()
+        self.commands.append((float(target[0]), float(velocity[0]), homing))
+
+    def feedback(self, q):
+        if self.path.with_suffix('.fault').exists():
+            raise RuntimeError('simulated motor fault')
+        return super().feedback(q)
+
+    def stop(self):
+        self.path.write_text(json.dumps(dict(q=self.q.tolist(), pid=os.getpid(), commands=self.commands)))
+
+
+def until(condition):
+    deadline = time.monotonic() + 4
+    while not condition():
+        if time.monotonic() > deadline:
+            raise TimeoutError('Test condition not reached')
+        time.sleep(.005)
+
+
+@pytest.mark.parametrize('fault', [True, False])
+def test_spawn_shared_memory_home_and_fault(tmp_path, monkeypatch, fault):
+    cfg = DeployConfig.load(overrides=['robot.simulated=true'])
+    path = tmp_path / 'trace.json'
+    monkeypatch.setenv('SIM_TRACE', str(path))
+    robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
+    try:
+        for episode in range(2):
+            res, _, _ = robot.reserve(0)
+            assert robot.submit(res, np.tile([.2]*6 + [.9], (50, 1)))
+            until(lambda: robot.snapshot()['cursor'] >= 4)
+            if episode == 0:
+                robot.home()
+                st = robot.snapshot()
+                assert st['cursor'] == 0 and st['health'] == Health.READY
+                np.testing.assert_allclose(st['last_target'][:6], 0, atol=1e-9)
+            elif fault:
+                path.with_suffix('.fault').touch()
+                until(lambda: not robot.process.is_alive())
+                with pytest.raises(RuntimeError, match='motor fault'):
+                    robot.snapshot()
+    finally:
+        if fault and path.with_suffix('.fault').exists():
+            with pytest.raises(RuntimeError, match='motor fault'):
+                robot.close()
+        else:
+            robot.close()
+    trace = json.loads(path.read_text())
+    assert trace['pid'] != os.getpid()
+    assert (max(abs(np.array(trace['q'][:6]))) > .001) == fault
+
+
+def test_serial_preflight_and_read_only_feedback():
+    cfg = DeployConfig.load().robot
+    sdk = {'param_file': 'motor_param/6dof_Panthera_params_follower.yaml'}
+    with patch('deploy.panthera.robot.sdk_serial_ports', return_value=['/fake']), patch('deploy.panthera.robot.subprocess.run') as run:
+        run.return_value = SimpleNamespace(returncode=0, stdout='123', stderr='')
+        with pytest.raises(RuntimeError, match='busy'):
+            preflight(cfg, sdk)
+    with patch('deploy.panthera.robot.preflight'), patch.dict(sys.modules, Panthera_lib=Mock()):
+        backend = SDKBackend(cfg, True, sdk)
+    fake = backend.robot
+    fake.motor_count = 6
+    motors = [SimpleNamespace(time=1, position=0., fault=0) for _ in range(7)]
+    fake.get_current_state.return_value = motors[:6]
+    fake.get_current_state_gripper.return_value = motors[-1]
+    backend.start()
+    np.testing.assert_array_equal(backend.feedback(None), 0)
+    backend.send(np.ones(7), np.ones(6), False)
+    backend.stop()
+    fake.Joint_Pos_Vel.assert_not_called()
+    fake.gripper_control.assert_not_called()
+    fake.set_stop.assert_not_called()
+    backend.last_updates[2] -= .51
+    with pytest.raises(TimeoutError):
+        backend.feedback(None)
+    motors[1].fault = 1
+    with pytest.raises(RuntimeError, match='fault'):
+        backend.feedback(None)
+
+
+def test_camera_age_skew_and_callback_isolation():
+    cfg = replace(DeployConfig.load().cameras, simulated=True, camera_warmup_frames=1,
+                  camera_width=16, camera_height=16)
+    gate = threading.Event()
+    cameras = Cameras(cfg, on_frame=lambda *args: gate.wait(.5))
+    try:
+        until(lambda: cameras.latest[CAMERA_KEYS[0]][1]['sequence'] > 5)
+        images, metadata = cameras.read_latest()
+        assert all(not rgb.flags.writeable for rgb in images.values())
+        with cameras.condition:
+            m = cameras.latest[CAMERA_KEYS[0]][1]
+            m['host_monotonic_ns'] -= 200_000_000
+            with pytest.raises(TimeoutError, match='skew'):
+                cameras.read_latest(1)
+            with pytest.raises(TimeoutError, match='Stale'):
+                cameras.read_latest(.01)
+    finally:
+        gate.set()
+        cameras.close()
+
+
+def test_recorder_encoder_queue_and_disk_failures(tmp_path):
+    cfg = DeployConfig.load()
+    c = replace(cfg.cameras, camera_width=16, camera_height=16)
+    rc = replace(cfg.recorder, recording_queue_size=1)
+    r = Recorder(tmp_path / 'episode', rc, c, asdict(cfg))
+    key = CAMERA_KEYS[0]
+    gate = threading.Event()
+    arrived = threading.Event()
+    def slow(rgb):
+        arrived.set()
+        gate.wait(1)
+        raise BrokenPipeError()
+    try:
+        assert len(r.writers) == 2
+        r.writers[key].write = slow
+        r.on_frame(key, np.zeros((16, 16, 3), np.uint8), {})
+        assert arrived.wait(2)
+        r.event(event='queued')
+        r.event(event='dropped')
+        assert r.dropped_frames == 1
+        r.writers[key].proc.kill()
+        gate.set()
+    finally:
+        r.close()
+    assert r.dropped_frames >= 2
+    assert json.loads((r.directory / 'rollout.jsonl').read_text())['event'] == 'queued'
+    r = Recorder(tmp_path / 'episode', rc, c, {})
+    r.observation(0, {})
+    r.close()
+    assert r.dropped_frames
+
+
+class FakeFrame:
+    def __init__(self, number):
+        self.number = number
+
+    def get_frame_number(self):
+        return self.number
+
+    def get_timestamp(self):
+        return self.number * 1000 / 30
+
+    def get_frame_timestamp_domain(self):
+        return 'hardware_clock'
+
+    def get_data(self):
+        return np.tile(np.array([self.number % 256, 17, 33], dtype=np.uint8), (6, 8, 1))
+
+
+class FakeRealSense:
+    stream = SimpleNamespace(color=1)
+    format = SimpleNamespace(rgb8=1)
+
+    def __init__(self, fail_start=None, gap=False):
+        self.pipelines = []
+        self.fail_start, self.gap = fail_start, gap
+
+    def config(self):
+        config = SimpleNamespace(serial=None, enable_stream=lambda *a: None)
+        config.enable_device = lambda serial: setattr(config, 'serial', serial)
+        return config
+
+    def pipeline(self):
+        sdk = self
+        class Pipeline:
+            def __init__(self):
+                self.stopped = threading.Event()
+                self.number = self.stop_calls = 0
+                self.started = False
+
+            def start(self, config):
+                if config.serial == sdk.fail_start:
+                    raise RuntimeError('injected camera start failure')
+                self.started = True
+
+            def wait_for_frames(self, timeout):
+                if self.stopped.wait(0.005):
+                    raise RuntimeError('pipeline stopped')
+                self.number += 1
+                if sdk.gap and self.number == 3:
+                    self.number += 1
+                frame = FakeFrame(self.number)
+                return SimpleNamespace(get_color_frame=lambda: frame)
+
+            def stop(self):
+                self.stop_calls += 1
+                self.stopped.set()
+                if not self.started:
+                    raise RuntimeError('pipeline never started')
+        pipeline = Pipeline()
+        self.pipelines.append(pipeline)
+        return pipeline
+
+
+def test_hardware_frame_numbers_and_partial_camera_start():
+    config = replace(DeployConfig.load().cameras, camera_warmup_frames=3)
+    rs = FakeRealSense(gap=True)
+    gaps = []
+    with patch.dict(sys.modules, pyrealsense2=rs):
+        cameras = Cameras(config, on_frame=lambda key, rgb, meta: gaps.append(meta['missing_before']))
+        try:
+            until(lambda: 1 in gaps)
+        finally:
+            cameras.close()
+    assert all(p.stop_calls == 1 for p in rs.pipelines)
+    rs = FakeRealSense(fail_start=config.wrist_serial)
+    with patch.dict(sys.modules, pyrealsense2=rs), pytest.raises(RuntimeError, match='start failure'):
+        Cameras(config)
+    assert rs.pipelines[0].stop_calls == 1
+
+
+@pytest.mark.parametrize('exit_home,interrupted', [(False, False), (False, True), (True, False), (True, True)])
+def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_home, interrupted):
+    from deploy.panthera.runner import run
+
+    cfg = DeployConfig.load(overrides=[f'robot.return_to_zero_on_exit={int(exit_home)}'])
+    path = tmp_path / 'commands.json'
+    monkeypatch.setenv('SIM_TRACE', str(path))
+    robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
+    def episode(*args):
+        reservation, _, _ = robot.reserve(0)
+        assert robot.submit(reservation, np.full((50, 7), .2))
+        until(lambda: robot.snapshot()['cursor'] >= 6)
+        if interrupted:
+            raise KeyboardInterrupt
+
+    try:
+        with patch('deploy.panthera.runner.run_episode', side_effect=episode), patch('deploy.panthera.robot.RobotProcess', return_value=robot), \
+                patch('deploy.panthera.policy_client.PolicyClient') as client, patch('deploy.panthera.runner.Cameras'), \
+                patch('deploy.panthera.recorder.Recorder'), patch.object(robot, 'home', wraps=robot.home) as home:
+            client.return_value.action_horizon = 50
+            run('dry-run', cfg, interactive=False)
+            home.assert_not_called()  # The one close transition owns single-episode shutdown.
+    finally:
+        robot.close()
+    trace = json.loads(path.read_text())
+    transitions = np.array([row[:2] for row in trace['commands'] if row[2]])
+    assert len(transitions) >= 2
+    q, v = transitions.T
+    assert abs(v[-1]) < 1e-9
+    assert max(abs(np.diff(v))) <= cfg.robot.command_acceleration/cfg.robot.control_hz + 1e-9
+    if exit_home:
+        assert abs(q[-1]) < 1e-9
+    else:
+        assert q[-1] >= q[0] > 0 and np.all(np.diff(v) <= 1e-9)
+
+
+@pytest.mark.parametrize('source', ['motor', 'camera'])
+def test_run_preserves_original_fault_and_skips_home(tmp_path, monkeypatch, source):
+    from deploy.panthera.runner import run
+
+    cfg = DeployConfig.load()
+    path = tmp_path / 'commands.json'
+    monkeypatch.setenv('SIM_TRACE', str(path))
+    robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
+    observed = []
+    def episode(config, robot, cameras, *_):
+        res, _, _ = robot.reserve(0)
+        assert robot.submit(res, np.full((50, 7), .2))
+        until(lambda: robot.snapshot()['cursor'] >= 6)
+        try:
+            if source == 'motor':
+                path.with_suffix('.fault').touch()
+                until(lambda: not robot.process.is_alive())
+                robot.snapshot()
+            else:
+                cameras.health()
+        except RuntimeError as exc:
+            observed.append(exc)
+            raise
+
+    try:
+        with patch('deploy.panthera.runner.run_episode', side_effect=episode), patch('deploy.panthera.robot.RobotProcess', return_value=robot), \
+                patch('deploy.panthera.policy_client.PolicyClient') as client, patch('deploy.panthera.runner.Cameras') as cameras, \
+                patch('deploy.panthera.recorder.Recorder') as recorder, patch.object(robot, 'home', wraps=robot.home) as home:
+            client.return_value.action_horizon = 50
+            cameras.return_value.health.side_effect = RuntimeError('lost camera')
+            cameras.return_value.close.side_effect = OSError('camera cleanup failed')
+            recorder.return_value.close.side_effect = OSError('recorder cleanup failed')
+            # Exercise a shared-memory name already unlinked by another owner.
+            robot.memory.unlink()
+            with pytest.raises(RuntimeError) as caught:
+                run('dry-run', cfg, interactive=True)
+            assert observed and caught.value is observed[0]
+            home.assert_not_called()
+            assert robot.closed and not robot.process.is_alive()
+    finally:
+        robot.close()
+    trace = json.loads(path.read_text())
+    assert trace['q'][0] > .001
+    transitions = [row for row in trace['commands'] if row[2]]
+    if source == 'motor':
+        assert not transitions
+    else:
+        assert transitions and transitions[-1][1] == 0

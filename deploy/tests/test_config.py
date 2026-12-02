@@ -56,7 +56,7 @@ import sys
 for name in ('torch','triton','cuda','cupy','fluxvla','evdev','Panthera_lib'):
     sys.modules[name] = None
 from deploy.panthera import serve, config, trajectory, robot, cameras, recorder, policy_client, runner, leader, trigger, dual_control
-from deploy.tools import replay_action_smoothing, bench_dual_arm
+from deploy.tools import replay_action_smoothing, export_dagger_dataset, bench_dual_arm
 """], check=True)
 
 

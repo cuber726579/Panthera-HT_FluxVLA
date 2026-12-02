@@ -129,6 +129,10 @@ def project_target(desired, previous, velocity, args, lower, upper):
     return target, next_velocity
 
 
+class JointTrackingError(ValueError):
+    """Live joint feedback is too far from the command to continue applying torque."""
+
+
 def validate_committed_target(target, velocity, previous, previous_velocity, measured,
                               args, lower, upper):
     """Validate, never reproject, a committed SDK command against live feedback."""
@@ -150,9 +154,9 @@ def validate_committed_target(target, velocity, previous, previous_velocity, mea
             > args.max_gripper_step * abs(args.gripper_open - args.gripper_closed) + eps):
         raise ValueError('Committed gripper step exceeds configured limit')
     if np.max(abs(previous[:6] - measured[:6])) > args.max_tracking_error:
-        raise ValueError('Robot is not following the previous command')
+        raise JointTrackingError('Robot is not following the previous command')
     if np.max(abs(target[:6] - measured[:6])) > args.max_tracking_error:
-        raise ValueError('Next command would exceed tracking-error limit')
+        raise JointTrackingError('Next command would exceed tracking-error limit')
 
 
 class SafetyProjector:
@@ -173,6 +177,25 @@ class SafetyProjector:
                                   self.config, self.lower, self.upper)
 
 
+class TeleopProjector:
+    def __init__(self, robot, dagger, limits):
+        self.dt = 1 / robot.control_hz
+        self.velocity = min(dagger.teleop_velocity, robot.max_joint_step * robot.control_hz)
+        self.acceleration = dagger.teleop_acceleration
+        # Human targets are raw radians. Also respect a tighter calibrated step.
+        self.grip_step = robot.max_gripper_step * min(1., abs(robot.gripper_open - robot.gripper_closed))
+        self.limits = limits
+
+    def project(self, desired, previous, velocity):
+        lo, hi = self.limits.lower, self.limits.upper
+        desired = np.clip(vector(desired, 7, 'leader'), lo, hi)
+        q, v = acceleration_step(desired[:6], previous[:6], velocity,
+                                 dt=self.dt, max_velocity=self.velocity, acceleration=self.acceleration,
+                                 lower=lo[:6], upper=hi[:6])
+        grip = previous[6] + np.clip(desired[6] - previous[6], -self.grip_step, self.grip_step)
+        return np.r_[q, grip], v
+
+
 @dataclass(frozen=True)
 class Reservation:
     version: int
@@ -183,7 +206,7 @@ class Reservation:
 
 
 class TrajectoryBuffer:
-    """Single owner. Queue entries are (due_ns, projected SDK position, velocity).
+    """Single owner. Queue entries are (due_ns, projected SDK position, velocity, requested SDK position).
 
     An empty reservation starts on the next live tick even after a long wait.
     A timed reservation can only replace points beyond its locked prefix.
@@ -192,6 +215,7 @@ class TrajectoryBuffer:
         self.projector, self.mapping, self.clock = projector, mapping, clock
         self.period_ns = round(1e9 / projector.config.control_hz)
         self.max_steps, self.horizon = max_steps, horizon
+        self.requested_sdk = None
         self.points = deque()
         self.cursor = self.version = 0
         self.resync = True
@@ -232,32 +256,34 @@ class TrajectoryBuffer:
             raise ValueError(f'Expected {self.horizon} finite 7D actions')
         kept = [p for p in self.points if boundary is not None and p[0] < boundary]
         if kept:
-            _, previous, velocity = kept[-1]
+            _, previous, velocity, _ = kept[-1]
         start = reservation.prefix_len
         count = min(len(actions) - start, self.max_steps - self.cursor - len(kept))
         if limit is not None:
             count = min(count, limit)
         suffix = []
         for raw in actions[start:start + count]:
-            previous, velocity = self.projector.project(self.mapping.to_sdk(raw), previous, velocity)
-            suffix.append((previous, velocity))
+            requested = self.mapping.to_sdk(raw)
+            previous, velocity = self.projector.project(requested, previous, velocity)
+            suffix.append((previous, velocity, requested))
         now = self.clock()
         if boundary is not None and now > boundary:
             self.clear()
             return False
         first = boundary if boundary is not None else next_tick
         self.points = deque(kept)
-        self.points.extend((first + i * self.period_ns, q, v) for i, (q, v) in enumerate(suffix))
+        self.points.extend((first + i * self.period_ns, *point) for i, point in enumerate(suffix))
         self.resync = False
         self.version += 1
         return True
 
     def step(self, now, previous, velocity, measured):
+        self.requested_sdk = None
         if self.points and now >= self.points[0][0] + self.period_ns:
             # Skipping intermediate targets would violate slew limits.
             self.clear()
         if self.points and now >= self.points[0][0]:
-            _, target, speed = self.points.popleft()
+            _, target, speed, self.requested_sdk = self.points.popleft()
             self.cursor += 1
         else:
             target, speed = self.projector.brake(previous, velocity)

@@ -68,7 +68,7 @@ policy:
   endpoint: tcp://127.0.0.1:5555
   model: PI05FlowMatching
 recorder:
-  log_root: ${ROOT}/deploy/runs
+  log_root: ${ROOT}/deploy/runs/pi05
   save_observations: true
   recording_queue_size: 128
   recording_video_crf: 23

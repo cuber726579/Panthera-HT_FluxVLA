@@ -53,10 +53,10 @@ def test_no_torch_cuda_or_model_imports():
                 _check_imports(Path(directory) / filename)
     subprocess.run([sys.executable, '-c', """
 import sys
-for name in ('torch','triton','cuda','cupy','fluxvla'):
+for name in ('torch','triton','cuda','cupy','fluxvla','evdev','Panthera_lib'):
     sys.modules[name] = None
-from deploy.panthera import serve, config, trajectory, robot, cameras, recorder, policy_client, runner
-from deploy.tools import replay_action_smoothing
+from deploy.panthera import serve, config, trajectory, robot, cameras, recorder, policy_client, runner, leader, trigger, dual_control
+from deploy.tools import replay_action_smoothing, bench_dual_arm
 """], check=True)
 
 

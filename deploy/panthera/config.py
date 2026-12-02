@@ -36,9 +36,126 @@ class RobotConfig:
     gripper_open: float = 1.6
     gripper_torque: float = .5
     gripper_velocity: float = .5
+    open_gripper_on_start: bool = True
     joint_signs: list[float] = field(default_factory=lambda: [1.] * 6)
     joint_offsets: list[float] = field(default_factory=lambda: [0.] * 6)
     max_torque: list[float] = field(default_factory=lambda: [21., 36., 36., 21., 10., 10.])
+
+
+def motor_parameters(path, sdk):
+    return yaml.safe_load((Path(path).parent / sdk['param_file']).read_text())['robot']
+
+
+def serial_ids(motors):
+    return {port['serial_id'] for board in motors['CANboard'].values()
+            for port in board['CANport'].values()}
+
+
+@dataclass
+class DaggerConfig:
+    enabled: bool = False
+    leader_config: str = '${SDK_ROOT}/panthera_python/robot_param/Leader.yaml'
+    leader_simulated: bool = False
+    leader_active_in_dry_run: bool = True
+    follower_port_hint: str = ''
+    leader_port_hint: str = ''
+    servo_hz: int = 180
+    leader_motor_timeout_ms: int = 150
+    leader_rest_pose: list[float] = field(default_factory=lambda: [0.] * 6)
+    shadow_track: bool = True
+    shadow_velocity: float = .5
+    shadow_kp: list[float] = field(default_factory=lambda: [4, 8, 8, 4, 3, .5])
+    shadow_kd: list[float] = field(default_factory=lambda: [.4, .8, .8, .4, .3, .05])
+    align_velocity: float = .5
+    align_tolerance_rad: float = .05
+    align_timeout_s: float = 5.
+    teleop_velocity: float = .8
+    teleop_acceleration: float = 2.
+    teleop_tracking_error: float = .5
+    divergence_limit_rad: float = .3
+    divergence_time_s: float = .5
+    gravity_torque_limit: list[float] = field(default_factory=lambda: [15, 30, 30, 15, 5, 5])
+    follower_teleop_mode: str = 'pos_vel'
+    follower_teleop_kp: list[float] = field(default_factory=lambda: [10., 21., 21., 16., 13., 1.])
+    follower_teleop_kd: list[float] = field(default_factory=lambda: [1., 2., 2., .9, .8, .1])
+    follower_teleop_gripper_kp: float = 4.
+    follower_teleop_gripper_kd: float = .4
+    follower_teleop_gripper_torque: float = .5
+    follower_gravity_torque_limit: list[float] = field(default_factory=lambda: [15., 30., 30., 15., 5., 5.])
+    friction_coulomb: list[float] = field(default_factory=lambda: [.15, .01, .12, .01, .04, .04])
+    friction_viscous: list[float] = field(default_factory=lambda: [.05, .01, .05, .01, .02, .02])
+    friction_vel_threshold: float = .02
+    gripper_shadow_kp: float = .2
+    gripper_shadow_kd: float = .02
+    gripper_spring_pos: float = 1.5
+    gripper_spring_kp: float = 0.
+    gripper_spring_kd: float = .02
+    leader_gripper_friction_coulomb: float = .06
+    leader_gripper_friction_viscous: float = 0.
+    leader_gripper_vel_threshold: float = .15
+    leader_gripper_force_feedback: float = 0.
+    leader_gripper_torque_limit: float = 3.
+    auto_takeover: bool = False
+    grab_threshold_rad: float = .15
+    grab_time_s: float = .3
+    trigger_backend: str = 'keyboard'
+    trigger_device: str = ''
+    trigger_mode: str = 'toggle'
+    trigger_key: str = 'space'
+
+    def validate(self, robot, follower):
+        from .leader import JointLimits
+        leader = yaml.safe_load(Path(self.leader_config).read_text())['robot']
+        limits = JointLimits.intersection(follower, leader)
+        ids = [serial_ids(motor_parameters(path, sdk)) for path, sdk in
+               [(self.leader_config, leader), (robot.robot_config, follower)]]
+        if any(len(x) != 1 or min(x) < 1 for x in ids) or ids[0] == ids[1]:
+            raise ValueError('Expected distinct leader and follower serial_id')
+        if (len(self.leader_rest_pose) != 6 or
+                not all(lo <= min(0, q) and max(0, q) <= hi for lo, hi, q in
+                        zip(limits.lower, limits.upper, self.leader_rest_pose))):
+            raise ValueError('Zero and leader_rest_pose must lie inside joint intersection')
+        if (robot.control_hz != 30 or self.servo_hz <= 0 or self.servo_hz % robot.control_hz
+                or not 0 < self.leader_motor_timeout_ms <= 500):
+            raise ValueError('Invalid servo_hz, control_hz or leader_motor_timeout_ms')
+        if (self.trigger_backend not in ('keyboard', 'evdev', 'none')
+                or self.trigger_mode not in ('toggle', 'hold') or not self.trigger_key.strip()
+                or self.trigger_backend == 'evdev' and not self.trigger_device.strip()):
+            raise ValueError('Invalid trigger configuration')
+        if self.follower_teleop_mode not in ('pos_vel', 'mit', 'mit_all'):
+            raise ValueError(f'Unknown follower_teleop_mode: {self.follower_teleop_mode}')
+        for gains in (self.shadow_kp, self.shadow_kd, self.friction_coulomb, self.friction_viscous,
+                      self.gravity_torque_limit, self.follower_teleop_kp, self.follower_teleop_kd,
+                      self.follower_gravity_torque_limit):
+            if len(gains) != 6 or min(gains) < 0:
+                raise ValueError('Expected six nonnegative gains')
+        for key in ('velocity_limits', 'acceleration_limits', 'max_torque'):
+            if len(leader[key]) != 6 or not all(_matches(v, float) and v > 0 for v in leader[key]):
+                raise ValueError(f'Invalid leader SDK {key}')
+        if (not leader['gripper_installed'] or not leader['gripper_limits']['lower'] <=
+                self.gripper_spring_pos <= leader['gripper_limits']['upper']
+                or min(self.gripper_shadow_kp, self.gripper_shadow_kd,
+                       self.gripper_spring_kp, self.gripper_spring_kd) < 0):
+            raise ValueError('Invalid leader gripper configuration')
+        if not (limits.lower[6] <= min(robot.gripper_closed, robot.gripper_open)
+                and max(robot.gripper_closed, robot.gripper_open) <= limits.upper[6]):
+            raise ValueError('Gripper calibration outside dual arm intersection')
+        if self.trigger_backend == 'keyboard' and self.trigger_mode == 'hold':
+            raise ValueError('Hold requires evdev key-release events; use keyboard with toggle')
+        if (min(self.shadow_velocity, self.align_velocity, self.align_tolerance_rad, self.align_timeout_s,
+                self.teleop_velocity, self.teleop_acceleration, self.teleop_tracking_error, self.divergence_limit_rad,
+                self.divergence_time_s, self.grab_threshold_rad, self.grab_time_s, self.friction_vel_threshold,
+                self.leader_gripper_vel_threshold, self.leader_gripper_torque_limit,
+                self.follower_teleop_gripper_torque) <= 0
+                or min(self.follower_teleop_gripper_kp, self.follower_teleop_gripper_kd,
+                       self.leader_gripper_friction_coulomb, self.leader_gripper_friction_viscous,
+                       self.leader_gripper_force_feedback) < 0
+                or max(self.shadow_velocity, self.align_velocity) > min(leader['velocity_limits'])
+                or any(self.teleop_velocity > min(s['velocity_limits']) or
+                       self.teleop_acceleration > min(s['acceleration_limits']) for s in (leader, follower))
+                or any(v > m for v, m in zip(self.gravity_torque_limit, leader['max_torque']))
+                or any(v > m for v, m in zip(self.follower_gravity_torque_limit, follower['max_torque']))):
+            raise ValueError('Invalid DAgger motion or torque limit')
 
 
 @dataclass
@@ -111,6 +228,7 @@ class DeployConfig:
     policy: PolicyEndpointConfig
     recorder: RecorderConfig
     session: SessionConfig
+    dagger: DaggerConfig = field(default_factory=DaggerConfig)
 
     @classmethod
     def load(cls, path=DEFAULT_CONFIG, overrides=(), environ=None):
@@ -151,7 +269,7 @@ class DeployConfig:
             data[group][name] = parsed
 
         variables = {'ROOT': str(ROOT)}
-        for group, key in [('robot', 'sdk_root'), ('robot', 'robot_config'), ('recorder', 'log_root'),
+        for group, key in [('robot', 'sdk_root'), ('robot', 'robot_config'), ('dagger', 'leader_config'), ('recorder', 'log_root'),
                            *(('policy', k) for k in ('model_config', 'checkpoint', 'statistics', 'tokenizer_root'))]:
             value = data[group][key]
             if value:
@@ -205,6 +323,8 @@ class DeployConfig:
                 or r.action_smoothing not in ('acceleration', 'none')
                 or self.session.state_source not in ('measured', 'previous-target')):
             raise ValueError('Invalid trajectory configuration')
+        if self.dagger.enabled:
+            self.dagger.validate(r, sdk)
         endpoint = urlsplit(p.endpoint)
         if not (endpoint.scheme == 'ipc' and endpoint.path or
                 endpoint.scheme == 'tcp' and endpoint.hostname and endpoint.port):

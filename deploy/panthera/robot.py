@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from enum import IntEnum
 import glob
 import logging
+import math
 import multiprocessing as mp
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
@@ -16,6 +17,8 @@ import time
 import numpy as np
 import yaml
 
+from .config import motor_parameters, serial_ids
+from .leader import MotorFeedback, SDKLeaderBackend, SimulatedLeaderBackend
 from .trajectory import JointMapping, SafetyProjector, TrajectoryBuffer, acceleration_step, vector
 
 
@@ -30,7 +33,8 @@ class Health(IntEnum):
 
 _STATE = np.dtype([('measured', 'f8', 7), ('last_target', 'f8', 7), ('velocity', 'f8', 6),
                    ('cursor', 'i8'), ('tick_ns', 'i8'), ('remaining', 'i8'), ('resync', '?'), ('health', 'i4'),
-                   ('reason', 'S512')])
+                   ('reason', 'S512'), ('control_mode', 'U16'), ('leader_measured', 'f8', 7),
+                   ('leader_target', 'f8', 7), ('segment_id', 'i8'), ('hold_reason', 'U48'), ('step', 'i8')])
 
 
 def sdk_serial_ports(motor_config):
@@ -48,13 +52,33 @@ def sdk_serial_ports(motor_config):
     return ports
 
 
-def preflight(config, sdk):
-    motor_path = Path(config.robot_config).parent / sdk['param_file']
-    motors = yaml.safe_load(motor_path.read_text())['robot']
+def usb_identity(port):
+    device = (Path('/sys/class/tty') / Path(port).resolve().name / 'device').resolve()
+    for parent in (device, *device.parents):
+        if (parent / 'idVendor').is_file():
+            def read(name):
+                path = parent / name
+                return path.read_text().strip() if path.is_file() else ''
+            return dict(vid=read('idVendor'), pid=read('idProduct'), serial=read('serial'), path=str(parent))
+    return {}
+
+
+def selected_ports(path, sdk, hint=''):
+    motors = motor_parameters(path, sdk)
     ports = sdk_serial_ports(motors)
-    ids = [p['serial_id'] for b in motors['CANboard'].values() for p in b['CANport'].values()]
+    ids = serial_ids(motors)
     if not ids or min(ids) < 1 or max(ids) > len(ports):
         raise RuntimeError(f'SDK serial IDs {ids} cannot select from {ports}')
+    selected = [ports[i - 1] for i in sorted(ids)]
+    for port in selected:
+        identity = usb_identity(port) if hint else {}
+        if hint and not (Path(hint).resolve() == Path(port).resolve()
+                         or hint in (identity.get('serial'), identity.get('path'))):
+            raise RuntimeError(f'Port identity mismatch: {port} does not match {hint}')
+    return selected
+
+
+def check_owners(ports):
     if not shutil.which('fuser'):
         raise RuntimeError('fuser required to check serial ownership')
     owners = subprocess.run(['fuser', *ports], capture_output=True, text=True, timeout=5)
@@ -62,15 +86,31 @@ def preflight(config, sdk):
         raise RuntimeError(f'SDK serial ports busy or ownership unknown: {owners.stdout} {owners.stderr}')
 
 
-class SDKBackend:
-    def __init__(self, config, dry_run, sdk):
-        preflight(config, sdk)
-        sys.path.insert(0, str(Path(config.sdk_root) / 'panthera_python/scripts'))
-        from Panthera_lib import Panthera
-        self.config, self.dry_run = config, dry_run
-        self.robot = Panthera(config.robot_config)
-        self.last_stamps = np.zeros(7)
-        self.last_updates = np.full(7, time.monotonic())
+def preflight(config, sdk):
+    selected_ports(config.robot_config, sdk)
+    check_owners(sdk_serial_ports(motor_parameters(config.robot_config, sdk)))
+
+
+def preflight_dual(config, follower, leader):
+    ports = []
+    for simulated, path, sdk, hint in (
+            (config.robot.simulated, config.robot.robot_config, follower, config.dagger.follower_port_hint),
+            (config.dagger.leader_simulated, config.dagger.leader_config, leader, config.dagger.leader_port_hint)):
+        if not simulated:
+            ports.extend(selected_ports(path, sdk, hint))
+    if len({Path(p).resolve() for p in ports}) != len(ports):
+        raise RuntimeError('Leader and follower select the same physical port')
+    if ports:
+        check_owners(ports)
+
+
+class FollowerDriver:
+    def __init__(self, config, dry_run, robot):
+        self.config, self.dry_run, self.robot = config, dry_run, robot
+        self.monitor = MotorFeedback(config.feedback_timeout_s)
+        self.q = None
+        self.v = np.zeros(7)
+        self.tau = np.zeros(7)
 
     def start(self):
         if self.robot.motor_count != 6:
@@ -80,20 +120,12 @@ class SDKBackend:
             self.robot.motor_send_cmd()
 
     def feedback(self, last_target):
-        self.robot.send_get_motor_state_cmd()
-        self.robot.motor_send_cmd()
-        states = self.robot.get_current_state() + [self.robot.get_current_state_gripper()]
-        if len(states) != 7 or any(s.fault for s in states):
-            raise RuntimeError(f'Motor fault or missing motor: {[s.fault for s in states]}')
-        now = time.monotonic()
-        stamps = np.asarray([s.time for s in states])
-        self.last_updates[(stamps > 0) & (stamps != self.last_stamps)] = now
-        self.last_stamps = stamps
-        if np.any(now - self.last_updates > min(self.config.feedback_timeout_s, .5)):
-            raise TimeoutError('Motor feedback stopped updating')
-        if np.any(stamps <= 0):
-            return None
-        return vector([s.position for s in states], 7, 'motor feedback')
+        states = self.monitor.read(self.robot)
+        if states is not None:
+            self.v = vector([getattr(s, 'velocity', 0.) for s in states], 7, 'follower velocities')
+            self.tau = vector([getattr(s, 'torque', 0.) for s in states], 7, 'follower torques')
+            self.q = vector([s.position for s in states], 7, 'motor feedback')
+            return self.q.copy()
 
     def send(self, target, velocity, homing):
         if self.dry_run:
@@ -104,14 +136,45 @@ class SDKBackend:
         if not self.robot.gripper_control(target[6], 0. if homing else r.gripper_velocity, r.gripper_torque):
             raise RuntimeError('SDK rejected gripper command')
 
+    def send_mit(self, target7, vel7, dagger):
+        if self.dry_run:
+            return
+        friction = self.robot.get_friction_compensation(
+            self.v[:6], dagger.friction_coulomb, dagger.friction_viscous, dagger.friction_vel_threshold)
+        limit = np.asarray(dagger.follower_gravity_torque_limit)
+        tau = np.clip(self.robot.get_Gravity() + np.asarray(friction), -limit, limit)
+        kp, kd = dagger.follower_teleop_gripper_kp, dagger.follower_teleop_gripper_kd
+        grip_pos, grip_vel = float(target7[6]), float(vel7[6])
+        if kp > 0 and self.q is not None:
+            delta = dagger.follower_teleop_gripper_torque / kp
+            clamped = float(np.clip(grip_pos, self.q[6] - delta, self.q[6] + delta))
+            if clamped != grip_pos:
+                grip_pos, grip_vel = clamped, 0.
+        if not self.robot.gripper_control_MIT(grip_pos, grip_vel, 0., kp, kd, send=False):
+            raise RuntimeError('SDK rejected follower gripper MIT command')
+        if not self.robot.pos_vel_tqe_kp_kd(
+                target7[:6], vel7[:6], tau, dagger.follower_teleop_kp, dagger.follower_teleop_kd):
+            raise RuntimeError('SDK rejected follower joint MIT command')
+
     def stop(self):
         if not self.dry_run:
             self.robot.set_stop()
 
 
+class SDKBackend(FollowerDriver):
+    def __init__(self, config, dry_run, sdk, *, prechecked=False):
+        if not prechecked:
+            preflight(config, sdk)
+        sys.path.insert(0, str(Path(config.sdk_root) / 'panthera_python/scripts'))
+        from Panthera_lib import Panthera
+        super().__init__(config, dry_run, Panthera(config.robot_config))
+
+
 class SimulatedBackend:
     def __init__(self, config, dry_run, sdk):
         self.initial = np.r_[np.zeros(6), config.gripper_closed]
+        self.v = np.zeros(7)
+        self.tau = np.zeros(7)
 
     def start(self):
         pass
@@ -120,6 +183,9 @@ class SimulatedBackend:
         return self.initial.copy() if last_target is None else last_target.copy()
 
     def send(self, target, velocity, homing):
+        pass
+
+    def send_mit(self, target7, vel7, dagger):
         pass
 
     def stop(self):
@@ -161,6 +227,14 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                     cursor = buffer.cursor
                     if transition is None:
                         q, v = buffer.step(now, target, velocity, feedback)
+                    elif transition[0] == 'open_gripper':
+                        if now >= end_ns:
+                            raise TimeoutError('Open gripper timed out')
+                        q, v = safety.brake(target, velocity)
+                        grip_step = r.max_gripper_step * abs(r.gripper_open - r.gripper_closed)
+                        delta = r.gripper_open - target[6]
+                        q[6] = r.gripper_open if abs(delta) <= grip_step else target[6] + math.copysign(grip_step, delta)
+                        safety.validate(q, v, target, velocity, feedback)
                     else:
                         if now >= end_ns:
                             raise TimeoutError('Return to zero timed out')
@@ -175,26 +249,33 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                                 max_velocity=min(r.command_velocity, r.return_zero_velocity, r.max_joint_step*r.control_hz),
                                 acceleration=r.command_acceleration, lower=safety.lower, upper=safety.upper)
                         safety.validate(q, v, target, velocity, feedback)
-                    backend.send(q, v, transition is not None)
+                    backend.send(q, v, transition is not None and transition[0] != 'open_gripper')
                     if buffer.cursor != cursor:
                         try:
                             events.put_nowait(dict(event='command', step=cursor, plan_version=plan,
-                                                   host_monotonic_ns=now, sent_sdk=q.tolist(),
+                                                   host_monotonic_ns=now, requested_sdk=buffer.requested_sdk.tolist(),
+                                                   sent_sdk=q.tolist(),
                                                    measured_sdk=measured.tolist(), velocity_sdk=v.tolist()))
                         except queue.Full:
                             pass
                     target, velocity = q, v
-                    done = (transition and phase == Health.HOMING and max(abs(q[:6])) < 1e-9
-                            and max(abs(v)) < 1e-9 and max(abs(feedback[:6])) <= r.return_zero_tolerance)
-                    settled = (settled or now) if done else None
-                    held = transition is not None and not go_home and not np.any(v)
-                    finished = held or (settled is not None and now - settled >= 200_000_000)
+                    if transition is not None and transition[0] == 'open_gripper':
+                        tol = min(.06, .05 * abs(r.gripper_open - r.gripper_closed))
+                        finished = (not np.any(v) and abs(q[6] - r.gripper_open) <= 1e-9
+                                    and abs(feedback[6] - r.gripper_open) <= tol)
+                    else:
+                        done = (transition and phase == Health.HOMING and max(abs(q[:6])) < 1e-9
+                                and max(abs(v)) < 1e-9 and max(abs(feedback[:6])) <= r.return_zero_tolerance)
+                        settled = (settled or now) if done else None
+                        held = transition is not None and not go_home and not np.any(v)
+                        finished = held or (settled is not None and now - settled >= 200_000_000)
                     if finished:
                         buffer.cursor = plan = 0
                         if transition[0] != 'close':
                             phase = Health.READY
                     with lock:
-                        state[()] = (measured, q, v, buffer.cursor, now, len(buffer.points), buffer.resync, phase, b'')
+                        state[()] = (measured, q, v, buffer.cursor, now, len(buffer.points), buffer.resync, phase,
+                                     b'', '', np.zeros(7), np.zeros(7), 0, '', buffer.cursor)
                     if finished:
                         op, ident = transition
                         if op == 'close':
@@ -204,7 +285,7 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                 tick += buffer.period_ns
                 if tick <= time.monotonic_ns():
                     tick = time.monotonic_ns() + buffer.period_ns
-            if transition is not None:
+            if transition is not None and transition[0] != 'open_gripper':
                 time.sleep(max(0, (tick - time.monotonic_ns()) / 1e9))
                 continue
             if not pipe.poll(max(0, (tick - time.monotonic_ns()) / 1e9)):
@@ -213,12 +294,20 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                 op, ident, args = pipe.recv()
             except EOFError:
                 op, ident, args = 'close', None, ()
-            if op in ('close', 'home', 'hold'):
+            if op == 'open_gripper':
+                if target is None:
+                    raise RuntimeError('Robot not initialized')
+                go_home = False
+                buffer.clear()
+                transition, settled, phase = (op, ident), None, Health.BRAKING
+                timeout_s = max(10., abs(r.gripper_open - r.gripper_closed) / max(r.gripper_velocity, .1) + 5.)
+                end_ns = time.monotonic_ns() + int(timeout_s * 1e9)
+            elif op in ('close', 'home', 'hold'):
                 go_home = op == 'home' or (op == 'close' and r.return_to_zero_on_exit and args == (True,))
                 if target is None:
                     break
                 buffer.clear()
-                transition, phase = (op, ident), Health.BRAKING
+                transition, settled, phase = (op, ident), None, Health.BRAKING
                 end_ns = time.monotonic_ns() + int(r.return_zero_timeout_s * 1e9)
             elif op == 'reserve':
                 reservation = buffer.reserve(time.monotonic_ns(), *args)
@@ -257,7 +346,7 @@ def protected_cleanup():
 
 
 class RobotProcess:
-    def __init__(self, config, *, dry_run=False, backend_factory=None):
+    def __init__(self, config, *, dry_run=False, backend_factory=None, leader_factory=None):
         self.config = config
         ctx = mp.get_context('spawn')
         self.lock = ctx.Lock()
@@ -265,14 +354,24 @@ class RobotProcess:
         self.state = np.ndarray((), dtype=_STATE, buffer=self.memory.buf)
         self.state[...] = np.zeros((), dtype=_STATE)
         self.pipe, child = ctx.Pipe()
-        self.events = ctx.Queue(maxsize=1024)
+        self.events = ctx.Queue(maxsize=0 if config.dagger.enabled else 1024)
+        self.error_pipe = self.failure = None
         self.sequence = 0
         backend = backend_factory or (SimulatedBackend if config.robot.simulated else SDKBackend)
-        self.process = ctx.Process(target=_control, args=(config, dry_run, backend, child,
-                                                         self.memory.name, self.lock, self.events), name='panthera-control')
+        target = _control
+        args = (config, dry_run, backend, child, self.memory.name, self.lock, self.events)
+        if config.dagger.enabled:
+            from .dual_control import dual_control
+            target = dual_control
+            leader = leader_factory or (SimulatedLeaderBackend if config.dagger.leader_simulated else SDKLeaderBackend)
+            self.error_pipe, error_writer = ctx.Pipe(duplex=False)
+            args = (config, dry_run, backend, leader, *args[3:], error_writer)
+        self.process = ctx.Process(target=target, args=args, name='panthera-control')
         self.closed = False
         try:
             self.process.start()
+            if self.error_pipe:
+                error_writer.close()
             child.close()
             deadline = time.monotonic() + 20
             while self.snapshot()['health'] == Health.STARTING:
@@ -287,6 +386,10 @@ class RobotProcess:
     def snapshot(self):
         with self.lock:
             row = self.state.copy()
+        if self.error_pipe and row['health'] in (Health.STOPPED, Health.FAULT) and row['reason']:
+            if self.failure is None:
+                self.failure = self.error_pipe.recv()
+            raise self.failure
         if row['health'] == Health.FAULT:
             raise RuntimeError(bytes(row['reason']).rstrip(b'\0').decode(errors='replace'))
         if row['health'] == Health.STOPPED and not self.closed:
@@ -303,7 +406,9 @@ class RobotProcess:
         except (BrokenPipeError, ConnectionResetError):
             self.snapshot()  # Prefer the controller's fault reason when available.
             raise
-        deadline = time.monotonic() + self.config.robot.return_zero_timeout_s + 5
+        r = self.config.robot
+        open_timeout = max(10., abs(r.gripper_open - r.gripper_closed) / max(r.gripper_velocity, .1) + 5.)
+        deadline = time.monotonic() + max(r.return_zero_timeout_s, open_timeout) + 5
         while time.monotonic() < deadline:
             if self.pipe.poll(.02):
                 try:
@@ -323,6 +428,12 @@ class RobotProcess:
             except queue.Empty:
                 return
 
+    def begin_episode(self, mode):
+        return self._command('begin_episode', mode)
+
+    def set_mode(self, event):
+        return self._command('set_mode', event)
+
     def reserve(self, duration):
         return self._command('reserve', duration)
 
@@ -332,11 +443,14 @@ class RobotProcess:
     def hold(self):
         """Discard pending motion, brake to rest and reset the episode cursor."""
         with protected_cleanup():
-            self._command('hold')
+            return self._command('hold')
 
     def home(self):
         with protected_cleanup():
             self._command('home')
+
+    def open_gripper(self):
+        return self._command('open_gripper')
 
     def close(self, *, return_to_zero=True):
         if self.closed:
@@ -345,16 +459,17 @@ class RobotProcess:
         # close() is also called from finally/ExitStack and during failed startup.
         # Preserve the active failure and avoid homing with a compromised session.
         original = sys.exc_info()[1]
-        home_allowed = return_to_zero and (original is None or isinstance(original, KeyboardInterrupt))
+        normal_close = original is None or isinstance(original, KeyboardInterrupt)
+        home_allowed = return_to_zero and normal_close
         try:
             with protected_cleanup():
-                self._shutdown(home_allowed, check_health=original is None)
+                self._shutdown(home_allowed, normal_close, check_health=original is None)
         except Exception:
             if original is None:
                 raise
             logging.exception('Robot cleanup failed while handling %r', original)
 
-    def _shutdown(self, home_allowed, check_health):
+    def _shutdown(self, home_allowed, normal_close, check_health):
         with ExitStack() as resources:
             def unlink():
                 with suppress(FileNotFoundError):
@@ -362,17 +477,23 @@ class RobotProcess:
 
             resources.callback(unlink)
             resources.callback(self.memory.close)
+            if self.error_pipe:
+                resources.callback(self.error_pipe.close)
             resources.callback(self.pipe.close)
             resources.callback(self.events.close)
             if self.process.pid and self.process.is_alive():
                 try:
-                    self.pipe.send(('close', 0, (home_allowed,)))
+                    args = (home_allowed, normal_close) if self.config.dagger.enabled else (home_allowed,)
+                    self.pipe.send(('close', 0, args))
                 except (BrokenPipeError, OSError):
                     pass
                 # A first SIGINT may have interrupted a reserve response larger
                 # than the pipe buffer. Drain replies while the child homes.
                 deadline = time.monotonic() + self.config.robot.return_zero_timeout_s + 6
                 while self.process.is_alive() and time.monotonic() < deadline:
+                    if self.error_pipe:
+                        for _ in self.drain_events():
+                            pass
                     if self.pipe.poll(.05):
                         try:
                             self.pipe.recv()

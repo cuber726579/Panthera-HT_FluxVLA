@@ -2,6 +2,7 @@
 import gc
 import json
 import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,9 +11,25 @@ import zmq
 
 from deploy.panthera.config import PolicyEndpointConfig
 from deploy.panthera.policy_client import PolicyClient
+from deploy.tests.loopback import inproc_transport, tcp_available
+
+if not torch.cuda.is_available():
+    from scripts.infer_arm_progress import _ensure_namespace_package, _install_lightweight_fluxvla_imports
+    _install_lightweight_fluxvla_imports()
+    _ensure_namespace_package('fluxvla.engines.runners', Path(__file__).resolve().parents[2] / 'fluxvla/engines/runners')
+
 from fluxvla.engines.runners.serving.zmq_server import create_server
 from fluxvla.transforms.lingbot_robotwin import LingBotPantheraActions
 from fluxvla.transforms.normalize import DenormalizeDeltaAction
+
+
+@pytest.fixture(autouse=True)
+def local_transport():
+    if tcp_available():
+        yield
+    else:
+        with inproc_transport(remap=True):
+            yield
 
 
 def delta(norm_type='quantile'):

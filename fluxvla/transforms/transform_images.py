@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Dict, List, Optional, Tuple, Union
 
 import cv2
@@ -37,6 +38,33 @@ PAD_POSITIONS = (
     'center',
 )
 PAD_POSITIONS_TEXT = ', '.join(PAD_POSITIONS)
+_UINT8_SIMPLE_NORM_LUT = (np.arange(256, dtype=np.float32) / 255.0) * 2.0 - 1.0
+
+
+def _pil_bilinear_coeffs(in_size: int, out_size: int):
+    """Pillow Resample.c pixel centers, edge normalization and 22-bit weights."""
+    scale = in_size / out_size
+    support = max(1.0, scale)
+    inv_support = 1.0 / support
+    starts = np.empty(out_size, dtype=np.int32)
+    coeffs = np.zeros((out_size, 2 * math.ceil(support) + 1), dtype=np.int32)
+    for x in range(out_size):
+        center = (x + 0.5) * scale
+        start = max(0, int(center - support + 0.5))
+        end = min(in_size, int(center + support + 0.5))
+        weights = [max(0.0, 1.0 - abs((i - center + 0.5) * inv_support))
+                   for i in range(start, end)]
+        total = sum(weights)
+        starts[x] = start
+        coeffs[x, :end - start] = [int(w / total * (1 << 22) + 0.5) for w in weights]
+    return starts, coeffs
+
+
+def gpu_pil_resize_pad_normalize(raw_nhwc_u8, height: int, width: int, *,
+                                 out_format: str = 'nchw_fp32', workspace: dict | None = None):
+    """CUDA implementation of the PIL and SimpleNormalizeImages transform pair."""
+    from fluxvla.ops.triton.pi05_fast_ops import gpu_pil_resize_pad_normalize as resize
+    return resize(raw_nhwc_u8, height, width, out_format=out_format, workspace=workspace)
 
 
 def _sinc(x: np.ndarray) -> np.ndarray:
@@ -162,23 +190,26 @@ def _resize_chw_with_pad(image: np.ndarray, height: int, width: int,
 
 
 def _resize_chw_with_pad_pil(image: np.ndarray, height: int,
-                             width: int) -> np.ndarray:
-    """Replicate OpenPI client's PIL ``resize_with_pad`` implementation."""
-    image_hwc = image.transpose(1, 2, 0)
-    cur_height, cur_width = image_hwc.shape[:2]
+                             width: int, *, out: Optional[np.ndarray] = None) -> np.ndarray:
+    """Apply OpenPI's PIL resize, optionally writing into a zero-filled CHW slice."""
+    channels, cur_height, cur_width = image.shape
     if (cur_height, cur_width) == (height, width):
-        return image.copy()
+        if out is None:
+            return image.copy()
+        out[...] = image
+        return out
 
     ratio = max(cur_width / width, cur_height / height)
     resized_height = int(cur_height / ratio)
     resized_width = int(cur_width / ratio)
-    resized = Image.fromarray(image_hwc).resize(
+    resized = Image.fromarray(image.transpose(1, 2, 0)).resize(
         (resized_width, resized_height), resample=Image.Resampling.BILINEAR)
-    canvas = Image.new(resized.mode, (width, height), 0)
-    pad_height = max(0, int((height - resized_height) / 2))
-    pad_width = max(0, int((width - resized_width) / 2))
-    canvas.paste(resized, (pad_width, pad_height))
-    return np.asarray(canvas).transpose(2, 0, 1)
+    if out is None:
+        out = np.zeros((channels, height, width), dtype=image.dtype)
+    top = (height - resized_height) // 2
+    left = (width - resized_width) // 2
+    out[:, top:top + resized_height, left:left + resized_width] = np.asarray(resized).transpose(2, 0, 1)
+    return out
 
 
 @TRANSFORMS.register_module()
@@ -467,18 +498,21 @@ class ResizeImagesWithPad:
 
         else:
             images = data['images']
-        resized_images = list()
-        for image in images:
-            if self.backend == 'pil':
-                resized_images.append(
-                    _resize_chw_with_pad_pil(image, self.height, self.width))
-            else:
-                resized_images.append(
-                    _resize_chw_with_pad(image, self.height, self.width,
-                                         self.pad_value, self.pad_direction))
-
-        resized_images = np.concatenate(resized_images, axis=0)
-        data['images'] = resized_images
+        if self.backend == 'pil':
+            images = tuple(images)
+            channels = sum(image.shape[0] for image in images)
+            dtype = np.result_type(*(image.dtype for image in images))
+            out = np.zeros((channels, self.height, self.width), dtype=dtype)
+            start = 0
+            for image in images:
+                end = start + image.shape[0]
+                _resize_chw_with_pad_pil(image, self.height, self.width, out=out[start:end])
+                start = end
+            data['images'] = out
+        else:
+            data['images'] = np.concatenate([
+                _resize_chw_with_pad(image, self.height, self.width, self.pad_value, self.pad_direction)
+                for image in images], axis=0)
         return data
 
 
@@ -1419,6 +1453,10 @@ class SimpleNormalizeImages:
             return data
 
         images = source.reshape(-1, 3, source.shape[-2], source.shape[-1])
+        if source.dtype == np.uint8:
+            flat = images.reshape(-1, source.shape[-2], source.shape[-1])
+            data[self.key] = _UINT8_SIMPLE_NORM_LUT[flat]
+            return data
 
         normalized_images = list()
         for image in images:

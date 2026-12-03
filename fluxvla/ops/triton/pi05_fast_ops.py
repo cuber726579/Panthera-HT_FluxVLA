@@ -1,4 +1,5 @@
 """Attention and BF16/FP8 pointwise kernels for PI0.5 RTC inference."""
+from functools import lru_cache
 
 import torch
 import triton
@@ -13,6 +14,119 @@ from .matmul_triton_ops import matmul_small
 
 
 DECODER_KV_SPLITS = 4
+
+
+@lru_cache(maxsize=64)
+def _pil_axis(stream, src, dst):
+    from fluxvla.transforms.transform_images import _pil_bilinear_coeffs
+    starts, weights = _pil_bilinear_coeffs(src, dst)
+    return torch.from_numpy(starts).to(stream.device), torch.from_numpy(weights).to(stream.device)
+
+
+@lru_cache(maxsize=8)
+def _simple_norm_lut(stream):
+    from fluxvla.transforms.transform_images import _UINT8_SIMPLE_NORM_LUT
+    return torch.from_numpy(_UINT8_SIMPLE_NORM_LUT).to(stream.device)
+
+
+@triton.jit
+def _pil_horizontal(Raw, Tmp, Starts, Weights, SRC_W: tl.constexpr,
+                    DST_W: tl.constexpr, TAPS: tl.constexpr, BLOCK: tl.constexpr):
+    # One row of one RGB view. libImaging rounds back to uint8 between passes.
+    row = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = col < DST_W * 3
+    x = col // 3
+    start = tl.load(Starts + x, valid, other=0)
+    acc = tl.full((BLOCK,), 1 << 21, tl.int32)
+    for tap in range(TAPS):
+        src_x = start + tap
+        px = tl.load(Raw + (row * SRC_W + src_x) * 3 + col % 3,
+                     valid & (src_x < SRC_W), other=0).to(tl.int32)
+        weight = tl.load(Weights + x * TAPS + tap, valid, other=0)
+        acc += px * weight
+    tl.store(Tmp + row * DST_W * 3 + col, tl.minimum(acc >> 22, 255), valid)
+
+
+@triton.jit
+def _pil_vertical_lut(Tmp, Out, Lut, Starts, Weights,
+                      SRC_H: tl.constexpr, RES_H: tl.constexpr, RES_W: tl.constexpr,
+                      H: tl.constexpr, W: tl.constexpr, TOP: tl.constexpr,
+                      LEFT: tl.constexpr, TAPS: tl.constexpr, NHWC: tl.constexpr,
+                      BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    view, y = row // H, row % H
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x, ch = col // 3, col % 3
+    ry, rx = y - TOP, x - LEFT
+    inside = (ry >= 0) & (ry < RES_H) & (rx >= 0) & (rx < RES_W)
+    base = (view * SRC_H * RES_W + rx) * 3 + ch
+    if TAPS:
+        start = tl.load(Starts + ry, (ry >= 0) & (ry < RES_H), other=0)
+        acc = tl.full((BLOCK,), 1 << 21, tl.int32)
+        for tap in range(TAPS):
+            src_y = start + tap
+            px = tl.load(Tmp + base + src_y * RES_W * 3,
+                         inside & (src_y < SRC_H), other=0).to(tl.int32)
+            weight = tl.load(Weights + ry * TAPS + tap, (ry >= 0) & (ry < RES_H), other=0)
+            acc += px * weight
+        u8 = tl.minimum(acc >> 22, 255)
+    else:
+        u8 = tl.load(Tmp + base + ry * RES_W * 3, inside, other=0).to(tl.int32)
+    value = tl.load(Lut + u8)
+    if NHWC:
+        out_idx = row * W * 3 + col
+    else:
+        out_idx = ((view * 3 + ch) * H + y) * W + x
+    tl.store(Out + out_idx, value, col < W * 3)
+
+
+def gpu_pil_resize_pad_normalize(raw_nhwc_u8, height: int, width: int, *,
+                                 out_format: str = 'nchw_fp32', workspace: dict | None = None):
+    """Resize RGB views with Pillow's two integer passes and normalize into the final layout."""
+    raw = raw_nhwc_u8
+    if not raw.is_cuda or raw.dtype != torch.uint8 or raw.ndim != 4 or raw.shape[-1] != 3:
+        raise ValueError('Expected a CUDA uint8 [views, H, W, 3] tensor')
+    if out_format not in ('nchw_fp32', 'nhwc_bf16'):
+        raise ValueError(f'Unknown image output format {out_format!r}')
+    views, src_h, src_w, _ = raw.shape
+    if min(views, src_h, src_w, height, width) <= 0:
+        raise ValueError('Input and output image dimensions must be positive')
+    ratio = max(src_w / width, src_h / height)
+    rh, rw = int(src_h / ratio), int(src_w / ratio)
+    if min(rh, rw) < 1:
+        raise ValueError('PIL resized height and width must both be positive')
+    nhwc = out_format == 'nhwc_bf16'
+    block = 128
+    device = raw.device
+    with torch.cuda.device(device):
+        # Keep constants on their allocation stream so LRU eviction is safe during DMA or kernel execution.
+        stream = torch.cuda.current_stream(device)
+        tmp = raw.contiguous()
+        if rw != src_w:
+            shape = (views, src_h, rw, 3)
+            intermediate = workspace.pop(stream, None) if workspace is not None else None
+            if intermediate is None or intermediate.shape != shape:
+                intermediate = raw.new_empty(shape)
+            starts, weights = _pil_axis(stream, src_w, rw)
+            _pil_horizontal[(triton.cdiv(3 * rw, block), views * src_h)](
+                tmp, intermediate, starts, weights, src_w, rw, weights.shape[1], block)
+            tmp = intermediate
+        lut = _simple_norm_lut(stream)
+        if rh != src_h:
+            starts, weights = _pil_axis(stream, src_h, rh)
+            taps = weights.shape[1]
+        else:
+            starts = weights = None
+            taps = 0
+        out = (raw.new_empty((views, height, width, 3), dtype=torch.bfloat16) if nhwc else
+               raw.new_empty((1, views * 3, height, width), dtype=torch.float32))
+        _pil_vertical_lut[(triton.cdiv(width * 3, block), views * height)](
+            tmp, out, lut, starts, weights, src_h, rh, rw, height, width,
+            (height - rh) // 2, (width - rw) // 2, taps, nhwc, block)
+        if workspace is not None and rw != src_w:
+            workspace[stream] = tmp
+    return out
 
 
 @triton.jit

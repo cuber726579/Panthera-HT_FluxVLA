@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import zmq
 
-from .zmq_protocol import rtc_metadata
+from .zmq_protocol import inference_reuse_options, rtc_metadata
 from .policy import InferencePolicy, _as_numpy
 from .serializers import (FORMAT_PROTOBUF, MsgSerializer, ObsSerializer,
                           decode_predict_request, detect_format,
@@ -229,13 +229,16 @@ def create_policy_server(policy, host, port) -> PolicyServer:
                        unnorm_key: str = '',
                        rtc: dict | None = None,
                        seed: int | None = None,
+                       reuse_vision: bool = False,
+                       reuse_prefill: bool = False,
                        _obs_dict: dict = None,
                        _wire_format: int = 0) -> dict:
         nonlocal total_requests, total_infer_time
 
         obs = _obs_dict if _obs_dict is not None else \
             ObsSerializer.from_bytes(obs_data)
-        actions, infer_time = policy.predict_action(obs, unnorm_key=unnorm_key, rtc=rtc, seed=seed)
+        options = inference_reuse_options(rtc, reuse_vision, reuse_prefill)
+        actions, infer_time = policy.predict_action(obs, unnorm_key=unnorm_key, rtc=rtc, seed=seed, **options)
         action_bytes = serialize_actions(actions)
 
         with lock:
@@ -255,6 +258,9 @@ def create_policy_server(policy, host, port) -> PolicyServer:
         return {'action_data': action_bytes, 'infer_time': infer_time, **rtc_metadata(rtc)}
 
     def reset() -> dict:
+        reset_cache = getattr(getattr(policy, 'vla', None), 'reset_inference_cache', None)
+        if callable(reset_cache):
+            reset_cache()
         return {'status': 'ok'}
 
     def get_status() -> dict:

@@ -68,8 +68,6 @@ class DaggerConfig:
     leader_config: str = '${SDK_ROOT}/panthera_python/robot_param/Leader.yaml'
     leader_simulated: bool = False
     leader_active_in_dry_run: bool = True
-    follower_port_hint: str = ''
-    leader_port_hint: str = ''
     servo_hz: int = 180
     leader_motor_timeout_ms: int = 150
     leader_rest_pose: list[float] = field(default_factory=lambda: [0.] * 6)

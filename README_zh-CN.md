@@ -1152,7 +1152,7 @@ bash deploy/scripts/panthera.sh dagger --config "$profile" "${sim[@]}"
 
 回合中按 `s/f/d/q` 可成功保存、失败保存、丢弃或退出；到达步数上限或 Ctrl+C 后也可在打标提示输入 `s 4` 等 1–5 分评级。退出时未打标的回合保存为 `success=null`。数据目录包含双路视频、帧时间戳、逐拍命令和 `episode_meta.json`。人工段的 `action_sdk` 为同拍主臂读数，策略段为投影前目标；两者都保留夹爪原始弧度。实际下发命令在 `applied_sdk`。
 
-真机阶段由现场人员核实物理端口，在配置中填写 `follower_port_hint` 和 `leader_port_hint`。人工运行的 `python -m deploy.tools.bench_dual_arm` 默认只读；明确指定 `--leader-gravity-comp` 才输出补偿力矩。根据 P99 实测选择 30 的整数倍 `servo_hz`，确认主臂停放位和超时。正常关闭（含 Ctrl+C）时，主动主臂先停放再停机，关闭从臂回零只会让从臂制动后保持原位。两种采集模式的 `--dry-run` 仅保证从臂只读；主臂默认主动，可设置 `dagger.leader_active_in_dry_run=false`。
+人工运行的 `python -m deploy.tools.bench_dual_arm` 默认只读；明确指定 `--leader-gravity-comp` 才输出补偿力矩。根据 P99 实测选择 30 的整数倍 `servo_hz`，确认主臂停放位和超时。正常关闭（含 Ctrl+C）时，主动主臂先停放再停机，关闭从臂回零只会让从臂制动后保持原位。两种采集模式的 `--dry-run` 仅保证从臂只读；主臂默认主动，可设置 `dagger.leader_active_in_dry_run=false`。
 
 在 `fluxvla` 环境导出，通过 `--image-keys` 可按头部、腕部顺序指定两个训练图像键：
 

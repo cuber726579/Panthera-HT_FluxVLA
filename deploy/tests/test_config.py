@@ -100,7 +100,7 @@ def test_server_launcher_cli(tmp_path, monkeypatch, named):
             '--set', 'policy.tokenizer_root=/data/tokenizer'] if named else [profile.name]
     launcher = [LAUNCHER, 'serve'] if named else [sys.executable, '-m', 'deploy.panthera.serve']
     result = subprocess.run([*launcher, *args], cwd=tmp_path, check=True, capture_output=True, text=True)
-    cmd, tokenizer, stats = json.loads(result.stdout)
+    cmd, tokenizer, stats = json.loads(result.stdout.strip().splitlines()[-1])
     assert cmd[:3] == [sys.executable, '-m', 'fluxvla.engines.runners.serving.serve']
     assert cmd[cmd.index('--device')+1] == ('cuda:2' if named else 'cuda:0')
     assert cmd[cmd.index('--port')+1] == ('8000' if named else '7777')

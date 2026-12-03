@@ -202,6 +202,17 @@ def _print_controls(mode, config, directory):
               flush=True)
 
 
+def _episode_directory(log_root, mode):
+    root = Path(log_root)
+    base = f"{mode}_{time.strftime('%y%m%d-%H%M%S')}"
+    candidate = root / base
+    suffix = 1
+    while candidate.exists():
+        candidate = root / f'{base}_{suffix}'
+        suffix += 1
+    return candidate
+
+
 def _collect(mode, config, robot, cameras, client, budget, trigger, interactive):
     from .recorder import Recorder
     from .robot import protected_cleanup
@@ -209,7 +220,7 @@ def _collect(mode, config, robot, cameras, client, budget, trigger, interactive)
     while True:
         if mode == 'dagger' and config.robot.open_gripper_on_start:
             robot.open_gripper()
-        directory = Path(config.recorder.log_root) / f'{time.time_ns()}_{mode}'
+        directory = _episode_directory(config.recorder.log_root, mode)
         with _closing(Recorder(directory, config.recorder, config.cameras, asdict(config))) as recorder:
             cameras.on_frame = recorder.on_frame
             try:
@@ -296,7 +307,7 @@ def run(mode, config, *, interactive=None, dry_run=False, trigger=None):
         while True:
             if config.robot.open_gripper_on_start:
                 robot.open_gripper()
-            directory = Path(config.recorder.log_root) / f'{time.time_ns()}_{mode}'
+            directory = _episode_directory(config.recorder.log_root, mode)
             recorder = Recorder(directory, config.recorder, c, asdict(config))
             with _closing(recorder):
                 cameras.on_frame = recorder.on_frame

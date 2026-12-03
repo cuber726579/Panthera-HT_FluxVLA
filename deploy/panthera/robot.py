@@ -64,19 +64,13 @@ def usb_identity(port):
     return {}
 
 
-def selected_ports(path, sdk, hint=''):
+def selected_ports(path, sdk):
     motors = motor_parameters(path, sdk)
     ports = sdk_serial_ports(motors)
     ids = serial_ids(motors)
     if not ids or min(ids) < 1 or max(ids) > len(ports):
         raise RuntimeError(f'SDK serial IDs {ids} cannot select from {ports}')
-    selected = [ports[i - 1] for i in sorted(ids)]
-    for port in selected:
-        identity = usb_identity(port) if hint else {}
-        if hint and not (Path(hint).resolve() == Path(port).resolve()
-                         or hint in (identity.get('serial'), identity.get('path'))):
-            raise RuntimeError(f'Port identity mismatch: {port} does not match {hint}')
-    return selected
+    return [ports[i - 1] for i in sorted(ids)]
 
 
 def check_owners(ports):
@@ -94,11 +88,11 @@ def preflight(config, sdk):
 
 def preflight_dual(config, follower, leader):
     ports = []
-    for simulated, path, sdk, hint in (
-            (config.robot.simulated, config.robot.robot_config, follower, config.dagger.follower_port_hint),
-            (config.dagger.leader_simulated, config.dagger.leader_config, leader, config.dagger.leader_port_hint)):
+    for simulated, path, sdk in (
+            (config.robot.simulated, config.robot.robot_config, follower),
+            (config.dagger.leader_simulated, config.dagger.leader_config, leader)):
         if not simulated:
-            ports.extend(selected_ports(path, sdk, hint))
+            ports.extend(selected_ports(path, sdk))
     if len({Path(p).resolve() for p in ports}) != len(ports):
         raise RuntimeError('Leader and follower select the same physical port')
     if ports:

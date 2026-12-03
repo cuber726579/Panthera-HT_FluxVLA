@@ -47,17 +47,20 @@ def test_invalid_config(bad):
         config(bad)
 
 
-def test_dual_limits_and_port_identity():
+def test_dual_limits_and_preflight():
     cfg = config()
     follower, leader = sdks(cfg)
     leader['joint_limits']['lower'][0] = 4
     with pytest.raises(ValueError, match='intersection'):
         JointLimits.intersection(follower, leader)
+    cfg.robot.simulated = False
     cfg.dagger.leader_simulated = False
-    cfg.dagger.leader_port_hint = 'verified-serial'
     with patch('deploy.panthera.robot.sdk_serial_ports', return_value=['/fake/a', '/fake/b']), \
-            patch('deploy.panthera.robot.usb_identity', return_value={'serial': 'wrong'}), \
-            pytest.raises(RuntimeError, match='identity'):
+            patch('deploy.panthera.robot.check_owners') as check_owners:
+        preflight_dual(cfg, follower, leader)
+    check_owners.assert_called_once_with(['/fake/a', '/fake/b'])
+    with patch('deploy.panthera.robot.sdk_serial_ports', return_value=['/fake/a', '/fake/a']), \
+            pytest.raises(RuntimeError, match='same physical port'):
         preflight_dual(cfg, follower, leader)
 
 

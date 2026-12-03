@@ -127,7 +127,6 @@ stateDiagram-v2
 | `leader_config` | `${SDK_ROOT}/panthera_python/robot_param/Leader.yaml` | |
 | `leader_simulated` | `false` | 纯软件主臂 |
 | `leader_active_in_dry_run` | `true` | dry-run 时主臂是否主动（手感测试） |
-| `follower_port_hint` / `leader_port_hint` | `''` | USB 串号、`/dev/serial/by-path/…` 或 udev 符号链接；非空时 `preflight` 强校验 |
 | `servo_hz` | `180` | 必须是 `robot.control_hz` 的整数倍 |
 | `leader_motor_timeout_ms` | `150` | 主臂力矩模式电机超时，必须 `> 0` 且 `<= 500` |
 | `leader_rest_pose` | `[0]*6` | 主臂停放位（需在主臂限位内且重力稳定） |
@@ -168,7 +167,7 @@ stateDiagram-v2
 * 新增 `TeleopProjector`：截至限位交集 → 速度/加速度截断（复用 `braking_speed / acceleration_step` 的可行性保证），**只截断、不抛越界异常**；夹爪按 `max_gripper_step` 截断。
 
 ### 4.5 `deploy/panthera/robot.py`
-* `preflight`：`dagger.enabled` 时同时校验两臂所需串口、`fuser` 独占，以及 `*_port_hint` 与 `sdk_serial_ports()[serial_id-1]` 的物理身份一致。
+* `preflight`：`dagger.enabled` 时同时校验两臂所需串口不冲突及 `fuser` 独占。
 * `_STATE` 增加：`control_mode`、`leader_measured`(7)、`leader_target`(7)、`segment_id`、`hold_reason`（短码）。
 * 控制循环：`servo_hz` 主循环；主臂每拍读取 + 下发；每 `servo_hz // control_hz` 拍执行一次从臂读取、状态机推进、从臂下发与 30 Hz 遥测事件。
 * 新增命令：`set_mode(takeover | handback)`、`begin_episode(mode)`；模式实际生效拍由控制进程确定，写入共享内存与事件。
@@ -233,7 +232,7 @@ stateDiagram-v2
 ---
 
 ## 6. 硬件安全与上线
-1. **固定端口身份**：`udevadm info -a -n /dev/ttyACMx` 查串号/物理路径 → 配置 `*_port_hint` 或 udev 符号链接；`bench_dual_arm.py` 只读确认映射。
+1. **核实端口映射**：必要时可通过 `bench_dual_arm.py` 只读确认两臂串口映射与通信延时。
 2. **踏板权限**：示例 udev 规则 `SUBSYSTEM=="input", ATTRS{idVendor}=="xxxx", ATTRS{idProduct}=="yyyy", MODE="0660", GROUP="plugdev"`（用户已在 `plugdev` 组），并在 `panthera` 环境安装 `evdev`。
 3. **主臂停放**：`leader_rest_pose` 必须重力稳定；故障急停时操作者扶住主臂。
 4. 两臂间距大于最大臂展，避免影子跟随或回零干涉。

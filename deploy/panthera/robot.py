@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import yaml
@@ -192,6 +193,20 @@ class SimulatedBackend:
         pass
 
 
+def _mit_params(robot):
+    return SimpleNamespace(
+        follower_teleop_kp=robot.mit_kp,
+        follower_teleop_kd=robot.mit_kd,
+        follower_teleop_gripper_kp=robot.mit_gripper_kp,
+        follower_teleop_gripper_kd=robot.mit_gripper_kd,
+        follower_teleop_gripper_torque=robot.mit_gripper_torque,
+        follower_gravity_torque_limit=robot.mit_gravity_torque_limit,
+        friction_coulomb=robot.mit_friction_coulomb,
+        friction_viscous=robot.mit_friction_viscous,
+        friction_vel_threshold=robot.mit_friction_vel_threshold,
+    )
+
+
 def _control(config, dry_run, factory, pipe, name, lock, events):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     events.cancel_join_thread()
@@ -206,11 +221,18 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
         buffer = TrajectoryBuffer(safety, JointMapping(r), config.session.max_steps, config.trajectory.horizon)
         backend = factory(r, dry_run, sdk)
         backend.start()
+        mit_all = r.control_mode == 'mit_all'
+        mit_params = _mit_params(r) if mit_all else None
+        divisor = (r.servo_hz // r.control_hz) if mit_all else 1
+        step_period_ns = round(1e9 / r.servo_hz) if mit_all else buffer.period_ns
+        index = 0
+        mit_interp = None
         target, velocity = None, np.zeros(6)
         phase, transition, settled = Health.STARTING, None, None
         go_home = False
         plan = 0
         tick = time.monotonic_ns()
+        next_control_tick = tick
         while True:
             now = time.monotonic_ns()
             if now >= tick:
@@ -220,71 +242,88 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                 if measured is not None:
                     if np.any(measured[:6] < safety.lower) or np.any(measured[:6] > safety.upper):
                         raise ValueError('Measured joints outside hard limits')
-                    if target is None:
-                        target, phase = measured.copy(), Health.READY
-                    # In read-only mode track a virtual actuator while still monitoring every physical motor.
-                    feedback = target if dry_run else measured
-                    cursor = buffer.cursor
-                    if transition is None:
-                        q, v = buffer.step(now, target, velocity, feedback)
-                    elif transition[0] == 'open_gripper':
-                        if now >= end_ns:
-                            raise TimeoutError('Open gripper timed out')
-                        q, v = safety.brake(target, velocity)
-                        grip_step = r.max_gripper_step * abs(r.gripper_open - r.gripper_closed)
-                        delta = r.gripper_open - target[6]
-                        q[6] = r.gripper_open if abs(delta) <= grip_step else target[6] + math.copysign(grip_step, delta)
-                        safety.validate(q, v, target, velocity, feedback)
-                    else:
-                        if now >= end_ns:
-                            raise TimeoutError('Return to zero timed out')
-                        if phase == Health.BRAKING:
+                    if index == 0:
+                        if target is None:
+                            target, phase = measured.copy(), Health.READY
+                        # In read-only mode track a virtual actuator while still monitoring every physical motor.
+                        feedback = target if dry_run else measured
+                        cursor = buffer.cursor
+                        if transition is None:
+                            q, v = buffer.step(now, target, velocity, feedback)
+                        elif transition[0] == 'open_gripper':
+                            if now >= end_ns:
+                                raise TimeoutError('Open gripper timed out')
                             q, v = safety.brake(target, velocity)
-                            if go_home and not np.any(v):
-                                phase = Health.HOMING
+                            grip_step = r.max_gripper_step * abs(r.gripper_open - r.gripper_closed)
+                            delta = r.gripper_open - target[6]
+                            q[6] = r.gripper_open if abs(delta) <= grip_step else target[6] + math.copysign(grip_step, delta)
+                            safety.validate(q, v, target, velocity, feedback)
                         else:
-                            q = target.copy()
-                            q[:6], v = acceleration_step(
-                                np.zeros(6), target[:6], velocity, dt=1/r.control_hz,
-                                max_velocity=min(r.command_velocity, r.return_zero_velocity, r.max_joint_step*r.control_hz),
-                                acceleration=r.command_acceleration, lower=safety.lower, upper=safety.upper)
-                        safety.validate(q, v, target, velocity, feedback)
-                    backend.send(q, v, transition is not None and transition[0] != 'open_gripper')
-                    if buffer.cursor != cursor:
-                        try:
-                            events.put_nowait(dict(event='command', step=cursor, plan_version=plan,
-                                                   host_monotonic_ns=now, requested_sdk=buffer.requested_sdk.tolist(),
-                                                   sent_sdk=q.tolist(),
-                                                   measured_sdk=measured.tolist(), velocity_sdk=v.tolist()))
-                        except queue.Full:
-                            pass
-                    target, velocity = q, v
-                    if transition is not None and transition[0] == 'open_gripper':
-                        tol = min(.06, .05 * abs(r.gripper_open - r.gripper_closed))
-                        finished = (not np.any(v) and abs(q[6] - r.gripper_open) <= 1e-9
-                                    and abs(feedback[6] - r.gripper_open) <= tol)
-                    else:
-                        done = (transition and phase == Health.HOMING and max(abs(q[:6])) < 1e-9
-                                and max(abs(v)) < 1e-9 and max(abs(feedback[:6])) <= r.return_zero_tolerance)
-                        settled = (settled or now) if done else None
-                        held = transition is not None and not go_home and not np.any(v)
-                        finished = held or (settled is not None and now - settled >= 200_000_000)
-                    if finished:
-                        buffer.cursor = plan = 0
-                        if transition[0] != 'close':
-                            phase = Health.READY
-                    with lock:
-                        state[()] = (measured, q, v, buffer.cursor, now, len(buffer.points), buffer.resync, phase,
-                                     b'', '', np.zeros(7), np.zeros(7), 0, '', buffer.cursor)
-                    if finished:
-                        op, ident = transition
-                        if op == 'close':
-                            break
-                        pipe.send((ident, None))
-                        transition, settled = None, None
-                tick += buffer.period_ns
+                            if now >= end_ns:
+                                raise TimeoutError('Return to zero timed out')
+                            if phase == Health.BRAKING:
+                                q, v = safety.brake(target, velocity)
+                                if go_home and not np.any(v):
+                                    phase = Health.HOMING
+                            else:
+                                q = target.copy()
+                                q[:6], v = acceleration_step(
+                                    np.zeros(6), target[:6], velocity, dt=1/r.control_hz,
+                                    max_velocity=min(r.command_velocity, r.return_zero_velocity, r.max_joint_step*r.control_hz),
+                                    acceleration=r.command_acceleration, lower=safety.lower, upper=safety.upper)
+                            safety.validate(q, v, target, velocity, feedback)
+                        if mit_all:
+                            mit_interp = (target.copy(), q.copy(), np.r_[v, 0.])
+                            q_sub = mit_interp[0] + (mit_interp[1] - mit_interp[0]) / divisor
+                            backend.send_mit(q_sub, mit_interp[2], mit_params)
+                        else:
+                            backend.send(q, v, transition is not None and transition[0] != 'open_gripper')
+                        if buffer.cursor != cursor:
+                            try:
+                                events.put_nowait(dict(event='command', step=cursor, plan_version=plan,
+                                                       host_monotonic_ns=now, requested_sdk=buffer.requested_sdk.tolist(),
+                                                       sent_sdk=q.tolist(),
+                                                       measured_sdk=measured.tolist(), velocity_sdk=v.tolist()))
+                            except queue.Full:
+                                pass
+                        target, velocity = q, v
+                        if transition is not None and transition[0] == 'open_gripper':
+                            tol = min(.06, .05 * abs(r.gripper_open - r.gripper_closed))
+                            finished = (not np.any(v) and abs(q[6] - r.gripper_open) <= 1e-9
+                                        and abs(feedback[6] - r.gripper_open) <= tol)
+                        else:
+                            done = (transition and phase == Health.HOMING and max(abs(q[:6])) < 1e-9
+                                    and max(abs(v)) < 1e-9 and max(abs(feedback[:6])) <= r.return_zero_tolerance)
+                            settled = (settled or now) if done else None
+                            held = transition is not None and not go_home and not np.any(v)
+                            finished = held or (settled is not None and now - settled >= 200_000_000)
+                        if finished:
+                            buffer.cursor = plan = 0
+                            if transition[0] != 'close':
+                                phase = Health.READY
+                        with lock:
+                            state[()] = (measured, q, v, buffer.cursor, now, len(buffer.points), buffer.resync, phase,
+                                         b'', '', np.zeros(7), np.zeros(7), 0, '', buffer.cursor)
+                        if finished:
+                            op, ident = transition
+                            if op == 'close':
+                                break
+                            pipe.send((ident, None))
+                            transition, settled = None, None
+                    elif mit_all and target is not None:
+                        if mit_interp is not None:
+                            q_sub = mit_interp[0] + ((index + 1) / divisor) * (mit_interp[1] - mit_interp[0])
+                            vel_sub = mit_interp[2]
+                        else:
+                            q_sub = target.copy()
+                            vel_sub = np.zeros(7)
+                        backend.send_mit(q_sub, vel_sub, mit_params)
+                if target is not None:
+                    index = (index + 1) % divisor
+                tick += step_period_ns
                 if tick <= time.monotonic_ns():
-                    tick = time.monotonic_ns() + buffer.period_ns
+                    tick = time.monotonic_ns() + step_period_ns
+                next_control_tick = tick + ((-index) % divisor) * step_period_ns
             if transition is not None and transition[0] != 'open_gripper':
                 time.sleep(max(0, (tick - time.monotonic_ns()) / 1e9))
                 continue
@@ -314,7 +353,7 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                 pipe.send((ident, (reservation, target.copy(), measured.copy())))
             elif op == 'submit':
                 reservation, actions, limit = args
-                accepted = buffer.install(reservation, actions, target, velocity, next_tick=tick, limit=limit)
+                accepted = buffer.install(reservation, actions, target, velocity, next_tick=next_control_tick, limit=limit)
                 with lock:
                     state['remaining'], state['resync'] = len(buffer.points), buffer.resync
                 plan += int(accepted)

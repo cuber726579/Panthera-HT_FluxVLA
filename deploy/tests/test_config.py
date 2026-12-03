@@ -37,7 +37,10 @@ def test_overrides():
                                   'robot.feedback_timeout_s=1', 'robot.control_hz=true',
                                   'cameras.wrist_serial=153122074552', 'session.bogus=1',
                                   'trajectory.inference_mode=sync', 'trajectory.rtc_delay_steps=50',
-                                  'policy.warmup_runs=0'])
+                                  'policy.warmup_runs=0', 'robot.control_mode=mit',
+                                  'robot.servo_hz=100', 'robot.mit_kp=[-1,1,1,1,1,1]',
+                                  'robot.mit_gravity_torque_limit=[99,1,1,1,1,1]',
+                                  'robot.mit_friction_vel_threshold=0'])
 def test_invalid_config(bad):
     with pytest.raises(ValueError):
         DeployConfig.load(overrides=[bad])

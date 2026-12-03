@@ -2,11 +2,13 @@ robot:
   sdk_root: ~/project/Panthera-HT_SDK
   robot_config: ${SDK_ROOT}/panthera_python/robot_param/Follower.yaml
   control_hz: 30
+  control_mode: mit_all
+  servo_hz: 180
   motor_timeout_ms: 500
   feedback_timeout_s: 0.5
   return_zero_velocity: 0.3
   return_zero_timeout_s: 45
-  return_zero_tolerance: 0.03
+  return_zero_tolerance: 0.08
   command_velocity: 0.3
   command_acceleration: 1.5
   action_smoothing: acceleration
@@ -39,6 +41,15 @@ robot:
   - 21
   - 10
   - 10
+  mit_kp: [10.0, 21.0, 21.0, 16.0, 13.0, 2.0]
+  mit_kd: [1.0, 2.0, 2.0, 0.9, 0.8, 0.15]
+  mit_gripper_kp: 4.0
+  mit_gripper_kd: 0.4
+  mit_gripper_torque: 0.5
+  mit_gravity_torque_limit: [15.0, 30.0, 30.0, 15.0, 5.0, 5.0]
+  mit_friction_coulomb: [0.04, 0.01, 0.12, 0.01, 0.04, 0.04]
+  mit_friction_viscous: [0.01, 0.01, 0.05, 0.01, 0.02, 0.02]
+  mit_friction_vel_threshold: 0.06
 cameras:
   head_serial: '153122074552'
   wrist_serial: '260522273111'

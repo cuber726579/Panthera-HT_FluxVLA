@@ -19,6 +19,8 @@ class RobotConfig:
     robot_config: str = '${SDK_ROOT}/panthera_python/robot_param/Follower.yaml'
     simulated: bool = False
     control_hz: int = 30
+    control_mode: str = 'pos_vel'
+    servo_hz: int = 180
     motor_timeout_ms: int = 500
     feedback_timeout_s: float = .5
     return_to_zero_on_exit: bool = True
@@ -40,6 +42,15 @@ class RobotConfig:
     joint_signs: list[float] = field(default_factory=lambda: [1.] * 6)
     joint_offsets: list[float] = field(default_factory=lambda: [0.] * 6)
     max_torque: list[float] = field(default_factory=lambda: [21., 36., 36., 21., 10., 10.])
+    mit_kp: list[float] = field(default_factory=lambda: [10., 21., 21., 16., 13., 2.])
+    mit_kd: list[float] = field(default_factory=lambda: [1., 2., 2., .9, .8, .15])
+    mit_gripper_kp: float = 4.
+    mit_gripper_kd: float = .4
+    mit_gripper_torque: float = .5
+    mit_gravity_torque_limit: list[float] = field(default_factory=lambda: [15., 30., 30., 15., 5., 5.])
+    mit_friction_coulomb: list[float] = field(default_factory=lambda: [.04, .01, .12, .01, .04, .04])
+    mit_friction_viscous: list[float] = field(default_factory=lambda: [.01, .01, .05, .01, .02, .02])
+    mit_friction_vel_threshold: float = .06
 
 
 def motor_parameters(path, sdk):
@@ -315,6 +326,18 @@ class DeployConfig:
                 or r.feedback_timeout_s > .5 or c.camera_width % 2 or c.camera_height % 2
                 or p.warmup_runs < 1 or not 0 <= rec.recording_video_crf <= 51):
             raise ValueError('Invalid timing, safety or recording parameter')
+        if r.control_mode not in ('pos_vel', 'mit_all'):
+            raise ValueError(f'Unknown robot.control_mode: {r.control_mode}')
+        if r.servo_hz <= 0 or (r.control_mode == 'mit_all' and (r.servo_hz < r.control_hz or r.servo_hz % r.control_hz)):
+            raise ValueError('Invalid robot.servo_hz for control_mode')
+        for gains in (r.mit_kp, r.mit_kd, r.mit_gravity_torque_limit,
+                      r.mit_friction_coulomb, r.mit_friction_viscous):
+            if len(gains) != 6 or min(gains) < 0:
+                raise ValueError('Expected six nonnegative MIT gains')
+        if (min(r.mit_gripper_torque, r.mit_friction_vel_threshold) <= 0
+                or min(r.mit_gripper_kp, r.mit_gripper_kd) < 0
+                or any(v > m for v, m in zip(r.mit_gravity_torque_limit, sdk['max_torque']))):
+            raise ValueError('Invalid robot MIT gripper, friction or gravity torque parameter')
         if (t.inference_mode not in ('sync', 'async') or t.rtc_method not in ('none', 'prefix', 'guidance')
                 or t.inference_mode == 'sync' and t.rtc_method != 'none'
                 or t.rtc_use_vjp and t.rtc_method != 'guidance'

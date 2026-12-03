@@ -1,15 +1,29 @@
 import os
 import subprocess
 import sys
-from unittest.mock import PropertyMock, patch
+from pathlib import Path
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 import torch
+from mmengine import Config
 
 # The unrelated RADIO backbone probes CUDA when FluxVLA registers its models.
 with patch.object(torch.cuda, 'get_device_capability', return_value=(8, 0)):
+    from fluxvla.engines import build_vla_from_cfg
+    from fluxvla.models.vlas.pi0_flowmatching import PI0FlowMatching
     from fluxvla.models.vlas import pi05_flowmatching_inference_rtc as rtc
+    from fluxvla.models.vlas.pi05_flowmatching_inference_rtc import mm_projector
     from fluxvla.ops.triton import pi05_fast_ops
+
+
+CONFIG_DIR = Path(__file__).resolve().parents[2] / 'configs/pi05'
+
+
+@pytest.fixture(scope='module')
+def config():
+    return Config.fromfile(
+        CONFIG_DIR / 'pi05_paligemma_panthera_rtc_kernel_inference.py')
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -18,6 +32,521 @@ def single_cpu_thread():
     torch.set_num_threads(1)
     yield
     torch.set_num_threads(previous)
+
+
+def _small_config(config, width=8):
+    cfg = config.inference_model.to_dict()
+    cfg.update(proj_width=width, n_action_steps=3, triton_max_prompt_len=4)
+    # Gemma's packed Q/K layout still uses eight query heads of width 256.
+    for name in ('llm_backbone', 'llm_expert'):
+        cfg[name].update(hidden_size=width, intermediate_size=2 * width,
+                         num_hidden_layers=1, vocab_size=256)
+    cfg['llm_expert']['adarms_cond_dim'] = width
+    cfg['vision_backbone']['vision_config'].update(
+        image_size=16, patch_size=1, hidden_size=width, intermediate_size=2 * width,
+        num_hidden_layers=1, num_attention_heads=2, projection_dim=width)
+    for name in ('projector', 'time_mlp_in', 'time_mlp_out'):
+        cfg[name].update(in_dim=width, out_dim=width)
+    cfg['action_in_proj']['out_dim'] = width
+    cfg['action_out_proj']['in_dim'] = width
+    return cfg
+
+
+@pytest.fixture
+def model_cfg(config):
+    return _small_config(config)
+
+
+@pytest.fixture
+def model(model_cfg, request):
+    if getattr(request, 'param', None) is not None:
+        model_cfg['kernel_backend'] = request.param
+    return build_vla_from_cfg(model_cfg).eval().requires_grad_(False)
+
+
+def test_panthera_kernel_config(config):
+    cfg = config.inference_model
+    assert cfg.type == 'PI05FlowMatchingRTCInference'
+    assert cfg.num_views == 2
+    assert cfg.triton_max_prompt_len == 64
+    assert cfg.num_steps == 10
+    assert cfg.ori_action_dim == 7
+    assert cfg.max_action_dim == 32
+    assert cfg.n_action_steps == 50
+    assert cfg.proj_width == 1024 and cfg.openpi_fp32_flow
+    assert cfg.pretrained_name_or_path is None
+
+    base = Config.fromfile(CONFIG_DIR / 'pi05_paligemma_panthera_inference.py')
+    for name, kind in (
+        ('vision_backbone', 'SigLIPViTBackboneInference'),
+        ('llm_backbone', 'ConditionGemmaInferenceModel'),
+        ('llm_expert', 'ConditionGemmaInferenceModel'),
+        ('projector', 'LinearProjectorInference'),
+        ('action_in_proj', 'LinearProjectorInference'),
+        ('action_out_proj', 'LinearProjectorInference'),
+        ('time_mlp_in', 'LinearProjectorInference'),
+        ('time_mlp_out', 'LinearProjectorInference'),
+    ):
+        assert cfg[name] == dict(base.inference_model[name], type=kind)
+
+    transforms = base.inference.dataset.transforms
+    transforms[2].model_path = 'checkpoints/openpi_panthera_15000'
+    assert len(config.inference.dataset.transforms) == 6
+    assert config.inference.dataset.transforms == transforms
+
+
+@pytest.mark.parametrize('backend', ['fp8', 'mxfp8', 'nvfp4'])
+def test_panthera_fp8_config(config, backend):
+    cfg = Config.fromfile(CONFIG_DIR / f'pi05_paligemma_panthera_rtc_{backend}_inference.py')
+    assert cfg.inference_model == dict(config.inference_model, kernel_backend=backend)
+    assert cfg.inference == config.inference
+
+
+@pytest.mark.parametrize('model', [None, 'triton_legacy'], indirect=True)
+def test_output_projection_rescales_from_fp32_after_eager_release(model):
+    out = model.action_out_proj.projector
+    out.weight[0, 1] = 1.00375
+    out.bias[0] = -1.00375
+    raw_w = out.weight.T.contiguous().clone()
+    raw_b = out.bias.clone()
+    for value in (raw_w[1, 0], raw_b[0]):
+        single = (value * -0.1).bfloat16()
+        double = value.bfloat16() * -0.1
+        assert abs(single.view(torch.int16) - double.view(torch.int16)) == 1
+
+    model.prepare_for_inference('cpu')
+    for actual, expected in ((model._raw_action_out_proj_w, raw_w),
+                             (model._raw_action_out_proj_b, raw_b)):
+        assert actual.device.type == 'cpu' and actual.dtype == torch.float32
+        assert torch.equal(actual, expected)
+
+    weights, bufs = model._triton_weights, model._triton_bufs
+    encoder_weight, kv_cache = weights['encoder_attn_qkv_w'], bufs['encoder_K']
+    initial_times = weights['decoder_time_embeds'].clone()
+    for steps in (10, 8, 6, 5, 4, 10):
+        model.set_num_steps(steps)
+        assert model.num_steps == model._num_steps == steps
+        assert model.action_out_proj.projector.weight.is_meta
+        assert weights['encoder_attn_qkv_w'] is encoder_weight
+        assert bufs['encoder_K'] is kv_cache
+        for key, raw in (('w', raw_w), ('b', raw_b)):
+            torch.testing.assert_close(
+                weights['decoder_action_out_proj_' + key],
+                (raw * (-1.0 / steps)).bfloat16(), rtol=0, atol=0)
+        times = weights['decoder_time_embeds']
+        assert times.shape == (steps, model.proj_width)
+        if steps != 10:
+            assert not torch.equal(times[1], initial_times[1])
+        for key in ('attn', 'ffn', 'final'):
+            mods = bufs['decoder_adarms_mod_' + key]
+            base = getattr(model, '_base_adarms_mod_' + key + '_vec')
+            assert mods.shape == (*base.shape[:-1], model.n_action_steps,
+                                  3 * model.proj_width)
+            assert torch.equal(mods, base.unsqueeze(-2).expand_as(mods))
+        assert model._cuda_graph is None and not model._cuda_graph_ready
+        model._cuda_graph, model._cuda_graph_ready = object(), True
+    assert torch.equal(weights['decoder_time_embeds'], initial_times)
+    graph = model._cuda_graph
+    model.set_num_steps(10)
+    model.prepare_for_inference('cpu')
+    assert model._cuda_graph is graph and model._cuda_graph_ready
+
+
+@pytest.mark.parametrize('model', [None, 'triton_legacy'], indirect=True)
+def test_only_language_embedding_keeps_its_weights(model):
+    embed = model.llm_backbone.embed_tokens
+    expected = embed.weight.bfloat16().clone()
+    with patch.object(torch.cuda, 'empty_cache') as empty_cache:
+        model.prepare_for_inference('cpu')
+        model._offload_eager_modules_to_cpu()
+        empty_cache.assert_not_called()
+    assert embed is model.llm_backbone.embed_tokens
+    assert embed.weight.device.type == 'cpu'
+    assert model.device == embed.weight.device
+    torch.testing.assert_close(embed.weight, expected, rtol=0, atol=0)
+    for name, param in model.named_parameters():
+        if name != 'llm_backbone.embed_tokens.weight':
+            assert param.is_meta, name
+
+
+@pytest.mark.parametrize(('max_prompt_len', 'chunk_size', 'message'), [
+    (0, 3, 'max_prompt_len'),
+    (64, 449, '1024'),  # 2 * 256 + 64 + 449 = 1025
+])
+def test_sequence_bounds_precede_weight_materialization(
+        model, max_prompt_len, chunk_size, message):
+    with patch.object(model.vision_backbone, 'materialize_weights') as fuse:
+        with pytest.raises(ValueError, match=message):
+            model.materialize_inference_weights(
+                2, max_prompt_len, chunk_size, 10)
+        fuse.assert_not_called()
+
+
+@pytest.mark.parametrize('model', [None, 'triton_legacy'], indirect=True)
+def test_attention_inputs_back_the_last_partial_tile(model):
+    model.triton_max_prompt_len = 3
+    model.prepare_for_inference('cpu')
+    bufs = model._triton_bufs
+    for matrix in (bufs['encoder_Q'], bufs['decoder_q_buf'],
+                   bufs['encoder_K'][-1], bufs['encoder_V'][-1]):
+        rows, width = matrix.shape
+        assert rows % 32 and matrix.is_contiguous()
+        elements = matrix.untyped_storage().nbytes() // matrix.element_size()
+        padded_rows = (rows + 31) // 32 * 32
+        assert elements - matrix.storage_offset() >= padded_rows * width
+
+
+def test_decoder_rope_matches_eager_suffix_positions(model):
+    model.prepare_for_inference('cpu')
+    assert model._vit_num_patches == 256
+    image_masks = torch.ones(1, model.num_views * 256, dtype=torch.bool)
+    suffix_masks = torch.ones(1, model.n_action_steps, dtype=torch.bool)
+    prompt_indices = torch.arange(model.triton_max_prompt_len)[None]
+    for prompt_len in (1, 3, model.triton_max_prompt_len):
+        lang_masks = prompt_indices < prompt_len
+        prefix_masks = torch.cat((image_masks, lang_masks), dim=1)
+        prefix_offsets = prefix_masks.sum(1, keepdim=True)
+        positions = prefix_offsets + suffix_masks.cumsum(1) - 1
+        cos, sin = model.llm_backbone.rotary_emb(
+            torch.empty((), dtype=torch.bfloat16), positions)
+        half = cos.shape[-1] // 2
+        expected = torch.stack((cos[0, :, :half], sin[0, :, :half]), dim=-1)
+        torch.testing.assert_close(model._get_decoder_rope_weights(prompt_len),
+                                   expected.flatten(1), rtol=0, atol=0)
+
+
+def test_first_request_preserves_seeded_noise_and_host_prompt_length(model):
+    model.prepare_for_inference('cpu')
+    bufs = model._triton_bufs
+
+    def warmup():
+        bufs['diffusion_noise'].fill_(99)
+        bufs['encoder_x'].fill_(99)
+        model._cuda_graph = Mock()
+        model._cuda_graph_ready = True
+
+    batch = dict(images=torch.zeros(1, 6, 16, 16), states=torch.zeros(1, 7),
+                 lang_tokens=torch.tensor([[1, 2, 3, 0]]))
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(7)
+        expected_noise = PI0FlowMatching.sample_noise(
+            model, (1, model.n_action_steps, model.max_action_dim),
+            torch.device('cpu')).bfloat16().float()
+        torch.default_generator.manual_seed(7)
+        with patch.object(torch.cuda, 'device'), patch.object(
+                model, '_build_cuda_graph', side_effect=warmup), patch.object(
+                    torch.Tensor, 'item', side_effect=AssertionError('item')):
+            result = model.predict_action(**batch, _prompt_len=2,
+                                          lang_masks=torch.ones(1, 4))
+    model._cuda_graph.replay.assert_called_once_with()
+    torch.testing.assert_close(result, expected_noise, rtol=0, atol=0)
+    expected_emb = model.llm_backbone.embed_tokens(batch['lang_tokens'][0, :2])
+    expected_emb = expected_emb * expected_emb.shape[-1]**0.5
+    assert torch.equal(bufs['encoder_x'][512:514], expected_emb)
+    assert torch.count_nonzero(bufs['encoder_x'][514:]) == 0
+    assert bufs['valid_encoder_len'].item() == 514
+
+
+def test_predict_action_prompt_bounds_and_fallbacks(model):
+    model.prepare_for_inference('cpu')
+    batch = dict(images=torch.zeros(1, 6, 16, 16), states=torch.zeros(1, 7),
+                 lang_tokens=torch.tensor([[1, 2, 3, 0]]))
+    with patch.object(model, '_triton_forward',
+                      return_value=torch.zeros(3, 32)) as forward:
+        for length in (0, 5):
+            with pytest.raises(ValueError, match=r'must be in \[1, 4\]'):
+                model.predict_action(**batch, _prompt_len=length)
+        short_batch = dict(batch, lang_tokens=torch.tensor([[1]]))
+        with pytest.raises(ValueError, match='exceeds token width'):
+            model.predict_action(**short_batch, _prompt_len=2)
+        forward.assert_not_called()
+        model.predict_action(**batch, lang_masks=torch.tensor([[1, 1, 1, 0]]))
+        assert forward.call_args.args[2] == 3
+        model.predict_action(**batch)
+        assert forward.call_args.args[2] == 4
+
+
+def test_prepare_resolves_current_cuda_device_once(model):
+    with (
+        patch.object(torch.cuda, 'is_available', return_value=True),
+        patch.object(torch.cuda, 'current_device', return_value=1),
+        patch.object(torch.cuda, 'device') as context,
+        patch.object(model, 'materialize_inference_weights') as materialize,
+    ):
+        model.prepare_for_inference('cuda')
+        model.prepare_for_inference(torch.device('cuda:1'))
+    context.assert_called_once_with(torch.device('cuda:1'))
+    materialize.assert_called_once_with(
+        num_views=2, max_prompt_len=4, chunk_size=3, num_steps=10)
+
+
+def test_unknown_kernel_backend(model_cfg):
+    model_cfg['kernel_backend'] = 'sdpa'
+    with pytest.raises(ValueError, match='kernel_backend.*sdpa'):
+        build_vla_from_cfg(model_cfg)
+
+
+@pytest.mark.parametrize('backend,maximum,explicit,expected', [
+    ('cublas', 64, None, (32, 48, 64)), ('fp8', 56, None, (32, 48, 56)),
+    ('fp8_prefill', 4, None, (4,)), ('triton_legacy', 64, None, (64,)),
+    ('triton_legacy', 64, [48, 24, 48], (24, 48, 64))])
+def test_prompt_buckets(model_cfg, backend, maximum, explicit, expected):
+    model_cfg.update(kernel_backend=backend, triton_max_prompt_len=maximum, triton_prompt_buckets=explicit)
+    model = build_vla_from_cfg(model_cfg)
+    model.prepare_for_inference('cpu')
+    assert model._prompt_buckets == expected
+    for n in range(1, maximum + 1):
+        assert model._select_prompt_bucket(n) == min(b for b in expected if b >= n)
+    for n in (0, maximum + 1):
+        with pytest.raises(ValueError, match='prompt_len'):
+            model._select_prompt_bucket(n)
+
+
+@pytest.mark.parametrize('buckets', [[0], [-1], [65], [32.5], [True]])
+def test_invalid_prompt_buckets_precede_packing(model, buckets):
+    with patch.object(model.vision_backbone, 'materialize_weights') as pack:
+        with pytest.raises(ValueError, match='bucket'):
+            model.materialize_inference_weights(2, 64, 3, 1, triton_prompt_buckets=buckets)
+        pack.assert_not_called()
+
+
+def test_bucket_views_and_decoder_suffix_use_logical_length(model):
+    from triton.runtime.jit import JITFunction
+
+    model.triton_max_prompt_len = 64
+    model.num_steps = 1
+    model.prepare_for_inference('cpu')
+    enc = 560
+    heads = model._num_kv_heads
+    b = model._get_bucket_buffers(enc)
+    master = model._triton_bufs
+    assert b['encoder_K'] is master['encoder_K'] and b['encoder_V'] is master['encoder_V']
+    assert b['valid_encoder_len'] is master['valid_encoder_len']
+    for k in ('encoder_x', 'encoder_x_norm', 'encoder_rope_weights', 'encoder_gate_up_buf', 'encoder_hidden',
+              'encoder_Q', 'encoder_ctx_buf'):
+        assert b[k].shape[0] == (enc * heads if k in ('encoder_Q', 'encoder_ctx_buf') else enc)
+        assert b[k].is_contiguous() and b[k].data_ptr() == master[k].data_ptr()
+    with patch.object(JITFunction, 'run'), patch.object(rtc, 'split_qkv_apply_rope') as split:
+        model._run_forward('reuse_prefill', enc, b)
+    k_suffix, v_suffix = split.call_args.args[3:5]
+    for suffix, name in ((k_suffix, 'encoder_K'), (v_suffix, 'encoder_V')):
+        assert suffix.shape == (model.n_action_steps, model._head_dim)
+        assert suffix.data_ptr() == master[name][0, enc].data_ptr()
+
+
+@pytest.mark.parametrize('mode,vision,prefill', [('full', True, True), ('reuse_vision', False, True),
+                                                ('reuse_prefill', False, False)])
+def test_graph_only_executes_requested_stages(model, mode, vision, prefill):
+    model.prepare_for_inference('cpu')
+    with (patch.object(rtc, 'vision_encoder') as vit, patch.object(rtc, 'transformer_encoder_cublas') as enc,
+          patch.object(rtc, 'transformer_decoder_rtc_cublas') as dec):
+        model._run_forward(mode)
+    assert vit.call_count == int(vision) and enc.call_count == int(prefill)
+    dec.assert_called_once()
+
+
+def test_mode_graph_routing_cache_reset_and_fresh_inputs(model):
+    model.triton_max_prompt_len = 64
+    model.prepare_for_inference('cpu')
+    bufs = model._triton_bufs
+    tokens = torch.arange(64)[None]
+    nhwc = torch.ones_like(bufs['observation_images_normalized'])
+    full = dict(_images_nhwc_bf16=nhwc, lang_tokens=tokens)
+    captures = []
+
+    def capture(mode='full', bucket=None):
+        key = (mode, bucket or model._max_prompt_len)
+        captures.append(key)
+        model._cuda_graphs[key] = model._cuda_graph = Mock()
+        model._cuda_graph_ready = True
+
+    with patch.object(torch.cuda, 'device'), patch.object(model, '_build_cuda_graph', side_effect=capture):
+        model.predict_action(**full, _prompt_len=37, reuse_prefill=True)
+        assert model._cached_prompt_len == 37 and model._cached_prefill_bucket == 48
+        model.predict_action(lang_tokens=tokens, _prompt_len=50, rtc_config={'reuse_vision': True})
+        assert model._cached_prompt_len == 50 and model._cached_prefill_bucket == 64
+        assert torch.equal(bufs['observation_images_normalized'], nhwc)
+        rope = bufs['decoder_rope_weights'].clone()
+        noise = torch.ones(1, model.n_action_steps, model.max_action_dim)
+        result = model.predict_action(
+            noise=noise, prev_actions=noise * 4, prefix_len=1, _prompt_len=999,
+            rtc_config={'reuse_prefill': True, 'method': 'prefix'})
+        assert torch.equal(result[:, 1:], noise[:, 1:]) and torch.equal(result[:, :1], 4 * noise[:, :1])
+        assert torch.equal(bufs['decoder_rope_weights'], rope) and bufs['valid_encoder_len'].item() == 562
+        result = model.predict_action(noise=noise, prev_actions=noise * 4, prefix_len=1,
+                                      rtc_config={'reuse_prefill': True, 'method': 'none'})
+        assert torch.equal(result, noise)
+        model.predict_action(**full, _prompt_len=37, reuse_prefill=True, reset_history=True)
+        assert model._cuda_graph is model._cuda_graphs['full', 48]
+        model.reset_inference_cache()
+        assert model._cached_prefill_bucket is None and not model._has_cached_vision
+        model.predict_action(**full, _prompt_len=37, reuse_vision=True)
+        assert captures == [('full', 48), ('reuse_vision', 64), ('reuse_prefill', 64)]
+        assert model._cuda_graph.replay.call_count == 3
+        model.set_num_steps(6)
+        assert not model._cuda_graphs and model._cuda_graph is None and not model._cuda_graph_ready
+        assert model._cached_prefill_bucket is None and not model._has_cached_vision
+
+
+@pytest.mark.parametrize(('geometry', 'message'), [
+    ({'num_key_value_heads': 2}, 'one K/V head'),
+    ({'head_dim': 128}, 'share head_dim'),
+])
+def test_incompatible_kv_cache_precedes_packing(model_cfg, geometry, message):
+    model_cfg['llm_expert'].update(geometry)
+    model = build_vla_from_cfg(model_cfg).eval()
+    with patch.object(model.vision_backbone, 'materialize_weights') as pack:
+        with pytest.raises(ValueError, match=message):
+            model.prepare_for_inference('cpu')
+        pack.assert_not_called()
+
+
+def test_default_backend_single_encoder_layer(model):
+    assert model.kernel_backend == 'cublas'
+    model.prepare_for_inference('cpu')
+    weights, bufs = model._triton_weights, model._triton_bufs
+    for name, shape in (
+        ('encoder_ffn_gate_up_w', (0, 8, 32)),
+        ('encoder_ffn_down_w', (0, 16, 8)),
+        ('encoder_attn_o_w', (0, 2048, 8)),
+    ):
+        assert weights[name].shape == shape
+        assert weights[name].untyped_storage().nbytes() == 0
+    for name, shape in (
+        ('encoder_gate_up_buf', (516, 32)), ('encoder_qkv_buf', (516, 2560)),
+        ('decoder_gate_up_buf', (3, 32)), ('decoder_qkv_buf', (3, 2560)),
+        ('decoder_ctx_buf', (24, 256)), ('decoder_proj_buf', (3, 8)),
+    ):
+        assert bufs[name].shape == shape
+        assert bufs[name].is_contiguous()
+        assert bufs[name].dtype == torch.bfloat16
+    assert 'vision_x_split_k_buf' not in bufs
+    for side in ('encoder', 'decoder'):
+        assert side + '_logits_buf' not in bufs
+        assert side + '_attn_buf' not in bufs
+    with patch.object(model, '_prepare_cublas_weights') as repack:
+        model.set_num_steps(4)
+        model.prepare_for_inference('cpu')
+        repack.assert_not_called()
+
+
+@pytest.mark.parametrize('backend', ['cublas', 'triton_legacy'])
+def test_cpu_weight_packing(model_cfg, backend):
+    model_cfg['kernel_backend'] = backend
+    for name in ('llm_backbone', 'llm_expert'):
+        model_cfg[name]['num_hidden_layers'] = 2
+    model = build_vla_from_cfg(model_cfg).eval().requires_grad_(False)
+    original = model.llm_backbone.materialize_weights(role='llm')
+    original.update(model.llm_expert.materialize_weights(role='expert'))
+    model.prepare_for_inference('cpu')
+    weights = model._triton_weights
+    assert torch.equal(weights['encoder_attn_qkv_w'],
+                       original['encoder_attn_qkv_w'])
+    if backend == 'triton_legacy':
+        for key, tensor in original.items():
+            assert torch.equal(weights[key], tensor)
+        for side in ('encoder', 'decoder'):
+            assert side + '_gate_up_buf' not in model._triton_bufs
+            assert side + '_logits_buf' in model._triton_bufs
+            assert side + '_attn_buf' in model._triton_bufs
+        assert 'vision_x_split_k_buf' in model._triton_bufs
+        return
+
+    for side, layers in (('encoder', 1), ('decoder', 2)):
+        gate, up, down = (side + '_ffn_' + part + '_w'
+                          for part in ('gate', 'up', 'down'))
+        assert gate not in weights and up not in weights
+        packed = weights[side + '_ffn_gate_up_w']
+        assert packed.is_contiguous()
+        assert torch.equal(packed, torch.cat((original[gate][:layers],
+                                              original[up][:layers]), dim=-1))
+        assert torch.equal(weights[down], original[down][:layers])
+        assert weights[down].is_contiguous()
+        assert weights[down].untyped_storage().nbytes() == weights[down].nbytes
+    assert torch.equal(weights['encoder_attn_o_w'], original['encoder_attn_o_w'][:1])
+    assert weights['encoder_attn_o_w'].is_contiguous()
+    for name, layers in (('decoder_attn_qkv_w', 2), ('decoder_attn_o_w', 2)):
+        assert name not in weights
+        packed = weights[name + '_t']
+        assert packed.is_contiguous()
+        assert torch.equal(packed.transpose(1, 2), original[name][:layers])
+        assert packed[0].T.stride() == (1, original[name].shape[1])
+
+
+@pytest.mark.parametrize('model', ['fp8', 'fp8_prefill', 'mxfp8', 'nvfp4'], indirect=True)
+def test_unaligned_fp8_falls_back_to_bf16(model):
+    with patch.object(torch, '_scaled_mm', side_effect=AssertionError('CPU FP8 GEMM')):
+        model.prepare_for_inference('cpu')
+    weights = model._triton_weights
+    assert not any(name.endswith('_fp8_nk') for name in weights)
+    assert weights['vision_attn_qkv_w'].dtype == torch.bfloat16
+    assert weights['encoder_attn_qkv_w'].dtype == torch.bfloat16
+    assert weights['decoder_attn_qkv_w_t'].dtype == torch.bfloat16
+    assert 'fp8_one' not in model._triton_bufs
+
+
+@pytest.mark.parametrize('backend', ['fp8', 'fp8_prefill'])
+def test_offline_fp8_stacks(config, backend):
+    cfg = _small_config(config, width=16)
+    cfg['kernel_backend'] = backend
+    for name in ('llm_backbone', 'llm_expert'):
+        cfg[name]['num_hidden_layers'] = 2
+    model = build_vla_from_cfg(cfg).eval().requires_grad_(False)
+    original = model.vision_backbone.materialize_weights()
+    original.update(model.llm_backbone.materialize_weights(role='llm'))
+    original.update(model.llm_expert.materialize_weights(role='expert'))
+    with patch.object(torch, '_scaled_mm', side_effect=AssertionError('CPU FP8 GEMM')):
+        model.prepare_for_inference('cpu')
+
+    weights, bufs = model._triton_weights, model._triton_bufs
+    assert bufs['fp8_one'].shape == () and bufs['fp8_one'].dtype == torch.float32
+    assert bufs['fp8_one'].item() == 1.
+    packed_keys = set()
+    for stack in ('vision', 'encoder', 'decoder'):
+        up = 'ffn_up' if stack == 'vision' else 'ffn_gate_up'
+        for linear in ('attn_qkv', 'attn_o', up, 'ffn_down'):
+            name = stack + '_' + linear
+            if linear == 'ffn_gate_up':
+                gate, up_w = (stack + '_ffn_' + part + '_w' for part in ('gate', 'up'))
+                reference = torch.cat([original[gate], original[up_w]], dim=-1)
+                assert gate not in weights and up_w not in weights
+            else:
+                reference = original[name + '_w']
+            if stack == 'decoder' and backend == 'fp8_prefill':
+                key = name + ('_w_t' if linear.startswith('attn') else '_w')
+                actual = weights[key].transpose(1, 2) if key.endswith('_t') else weights[key]
+                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                continue
+            if stack == 'encoder' and linear != 'attn_qkv':
+                reference = reference[:-1]
+            assert name + '_w' not in weights and name + '_w_t' not in weights
+            packed_keys.add(name + '_w_fp8_nk')
+            nk = weights[name + '_w_fp8_nk']
+            scales = weights[name + '_scale']
+            assert nk.shape == reference.transpose(1, 2).shape and nk.is_contiguous()
+            assert nk.dtype == torch.float8_e4m3fn and nk.device.type == 'cpu'
+            assert nk[0].T.stride() == (1, reference.shape[1])
+            assert scales.shape == nk.shape[:2] and scales.dtype == torch.float32
+            assert torch.all(scales > 0)
+            expected = (reference.float().abs().amax(dim=1) / 448.).clamp_min(1.e-12)
+            torch.testing.assert_close(scales, expected, rtol=0, atol=0)
+            q = (reference.float().transpose(1, 2) / expected[..., None]).clamp(-448., 448.)
+            assert torch.equal(nk.float(), q.to(torch.float8_e4m3fn).float())
+    assert {key for key in weights if key.endswith('_fp8_nk')} == packed_keys
+    for key in ('vision_patch_embedding_w', 'encoder_multi_modal_projector_w',
+                'decoder_action_in_proj_w', 'decoder_action_out_proj_w',
+                'decoder_time_mlp_in_w', 'decoder_pre_attn_norm_mod_w'):
+        assert weights[key].dtype == torch.bfloat16
+    assert model.llm_backbone.embed_tokens.weight.dtype == torch.bfloat16
+    assert bufs['encoder_qkv_input'] is bufs['encoder_ffn_input']
+    assert bufs['vision_hidden_fp8'].shape == (512, 32)
+    assert bufs['encoder_hidden_fp8'].shape == (516, 32)
+    assert ('decoder_hidden_fp8' in bufs) == (backend == 'fp8')
+    assert 'vision_x_split_k_buf' not in bufs
+    scratch = bufs['decoder_attn_split_buf']
+    assert scratch.dtype == torch.float32 and scratch.numel() == 4 * 24 * 258
+    model.set_num_steps(4)
+    assert bufs['decoder_attn_split_buf'] is scratch
 
 
 def test_outer_scales_and_zero_channel():
@@ -48,6 +577,126 @@ def test_outer_scales_and_zero_channel():
     assert b.data_ptr() == nk[1].data_ptr() and scale.data_ptr() == sw[1].data_ptr()
     assert gemm.call_args.kwargs == dict(scale_a=one, scale_b=one, out_dtype=torch.bfloat16,
                                          use_fast_accum=True, out=raw)
+
+
+def test_mixed_alignment_in_an_fp8_stack(config):
+    cfg = _small_config(config, width=16)
+    cfg['kernel_backend'] = 'fp8'
+    cfg['vision_backbone']['vision_config']['intermediate_size'] = 30
+    cfg['llm_expert']['intermediate_size'] = 24
+    model = build_vla_from_cfg(cfg).eval().requires_grad_(False)
+    model.prepare_for_inference('cpu')
+    weights, bufs = model._triton_weights, model._triton_bufs
+    for linear in ('vision_attn_qkv', 'vision_attn_o', 'decoder_ffn_gate_up'):
+        assert weights[linear + '_w_fp8_nk'].dtype == torch.float8_e4m3fn
+    for linear in ('vision_ffn_up', 'vision_ffn_down', 'decoder_ffn_down'):
+        assert weights[linear + '_w'].dtype == torch.bfloat16
+    assert bufs['vision_qkv_input'].dtype == torch.float8_e4m3fn
+    assert bufs['vision_ffn_input'].dtype == torch.bfloat16
+    assert bufs['decoder_ffn_input'].dtype == torch.float8_e4m3fn
+    assert bufs['decoder_hidden'].dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize('backend', ['fp8', 'fp8_prefill'])
+def test_forward_routes_fp8_stacks_and_fused_bf16_decoder(config, backend):
+    from triton.runtime.jit import JITFunction
+
+    cfg = _small_config(config, width=16)
+    cfg.update(kernel_backend=backend, num_steps=1, proj_width=1024)
+    cfg['llm_backbone']['num_hidden_layers'] = 2
+    cfg['llm_expert'].update(hidden_size=1024, adarms_cond_dim=1024)
+    for name in ('time_mlp_in', 'time_mlp_out'):
+        cfg[name].update(in_dim=1024, out_dim=1024)
+    cfg['action_in_proj']['out_dim'], cfg['action_out_proj']['in_dim'] = 1024, 1024
+    model = build_vla_from_cfg(cfg).eval().requires_grad_(False)
+    model.prepare_for_inference('cpu')
+    weights, bufs = model._triton_weights, model._triton_bufs
+    with (patch.object(JITFunction, 'run'),
+          patch.object(rtc, 'conv2d_embed_res'),
+          patch.object(rtc, 'matmul_k_1024_2560_qkv_rope') as fused_qkv,
+          patch.object(rtc, 'flash_gqa_1kv', wraps=pi05_fast_ops.flash_gqa_1kv) as attention,
+          patch.object(rtc, '_outer_mm', wraps=rtc._outer_mm) as gemms,
+          patch.object(torch, '_scaled_mm', side_effect=AssertionError('CPU FP8 GEMM'))):
+        model._run_forward()
+
+    names = [c.args[1] for c in gemms.call_args_list]
+    expected = ['vision_attn_qkv', 'vision_attn_o', 'vision_ffn_up', 'vision_ffn_down',
+                'encoder_attn_qkv', 'encoder_attn_o', 'encoder_ffn_gate_up', 'encoder_ffn_down',
+                'encoder_attn_qkv']
+    if backend == 'fp8':
+        expected += ['decoder_attn_qkv', 'decoder_attn_o', 'decoder_ffn_gate_up', 'decoder_ffn_down']
+        fused_qkv.assert_not_called()
+    else:
+        fused_qkv.assert_called_once()
+        w = fused_qkv.call_args.args[1]
+        assert w.shape == (1024, 2560) and w.is_contiguous()
+        assert w.data_ptr() == weights['decoder_attn_qkv_w'].data_ptr()
+        assert 'decoder_qkv_buf' not in bufs
+    assert names == expected
+    assert all(c.args[3].dtype == torch.float8_e4m3fn and c.args[3].is_contiguous()
+               and c.args[4] is bufs['fp8_one'] and c.args[5].dtype == torch.bfloat16
+               for c in gemms.call_args_list)
+    assert attention.call_args.kwargs['split_buf'] is bufs['decoder_attn_split_buf']
+
+
+def test_nonstandard_head_width_prepares_legacy_attention_scratch(model_cfg):
+    for name in ('llm_backbone', 'llm_expert'):
+        model_cfg[name].update(head_dim=24, num_attention_heads=2)
+    model = build_vla_from_cfg(model_cfg).eval().requires_grad_(False)
+    model.prepare_for_inference('cpu')
+    bufs = model._triton_bufs
+    assert bufs['encoder_qkv_buf'].shape == (516, 96)
+    assert bufs['decoder_qkv_buf'].shape == (3, 96)
+    for side, shape in (('encoder', (1032, 516)), ('decoder', (6, 519))):
+        assert bufs[side + '_logits_buf'].shape == shape
+        assert bufs[side + '_attn_buf'].shape == shape
+        suffix = 3 if side == 'decoder' else 0
+        q = bufs['decoder_q_buf' if suffix else 'encoder_Q']
+        k = bufs['encoder_K'][0, :shape[1]]
+        v = bufs['encoder_V'][0, :shape[1]]
+        softmax = (pi05_fast_ops.softmax_kernel_prefix_suffix if suffix
+                   else pi05_fast_ops.softmax_kernel_masklen)
+        with (patch.object(pi05_fast_ops.matmul_abT_scale, 'run') as qk,
+              patch.object(softmax, 'run') as sm,
+              patch.object(pi05_fast_ops.matmul_small, 'run') as sv,
+              patch.object(torch.Tensor, 'new_empty') as alloc,
+              patch.object(torch.nn.functional, 'pad') as pad):
+            pi05_fast_ops.flash_gqa_1kv(
+                q, k, v, bufs[side + '_ctx_buf'], bufs['valid_encoder_len'],
+                516, suffix, 24**-0.5, logits=bufs[side + '_logits_buf'],
+                attn=bufs[side + '_attn_buf'])
+        alloc.assert_not_called()
+        pad.assert_not_called()
+        assert qk.call_count == sm.call_count == sv.call_count == 1
+        assert qk.call_args.args[2] is bufs[side + '_logits_buf']
+        assert sm.call_args.args[-2] is bufs['valid_encoder_len']
+        assert sv.call_args.args[0] is bufs[side + '_attn_buf']
+
+
+def test_cublas_device_move_preserves_column_major_matrix(model):
+    column_major = torch.arange(40, dtype=torch.bfloat16).view(5, 8).T
+    model._triton_weights = {'column_major': column_major}
+    model._device = torch.device('cpu')
+    model._move_triton_weights_to_cuda()
+    moved = model._triton_weights['column_major']
+    assert moved.stride() == (1, 8)
+    assert torch.equal(moved, column_major)
+
+
+def test_mm_projector_writes_only_image_rows(model):
+    model.prepare_for_inference('cpu')
+    w, b = model._triton_weights, model._triton_bufs
+    b['vision_x'].normal_()
+    b['encoder_x'].fill_(7)
+    normalized = torch.nn.functional.layer_norm(
+        b['vision_x'], (8,), w['vision_final_norm_w'],
+        w['vision_final_norm_b'], eps=1e-6)
+    expected = torch.addmm(w['encoder_multi_modal_projector_b'],
+                           normalized.flatten(0, 1),
+                           w['encoder_multi_modal_projector_w'])
+    mm_projector(w, b)
+    assert torch.equal(b['encoder_x'][:512], expected)
+    assert torch.all(b['encoder_x'][512:] == 7)
 
 
 def _assert_sm120_no_spills(tmp_path, kernel, call):
@@ -296,6 +945,31 @@ def test_fp8_epilogues_sm120_compile_without_spills(tmp_path):
               buf(2 * hidden, dtype=fp32), buf(rows, hidden, dtype=fp8), buf(rows, dtype=fp32))
 
 
+@pytest.mark.parametrize('backend', ['mxfp8', 'nvfp4'])
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda:0', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA Graph capture'))])
+def test_blackwell_tiny_cache_and_schedules(model_cfg, backend, device):
+    model_cfg.update(kernel_backend=backend, triton_max_prompt_len=64, num_steps=2)
+    # Keep the query/KV layout small enough for an actual CPU attention pass.
+    for key in ('llm_backbone', 'llm_expert'):
+        model_cfg[key].update(head_dim=4, num_attention_heads=2, num_key_value_heads=1,
+                              num_hidden_layers=2)
+    m = build_vla_from_cfg(model_cfg).eval().requires_grad_(False)
+    m.prepare_for_inference(device)
+    noise = torch.randn(1, m.n_action_steps, m.max_action_dim)
+    images = torch.randn_like(m._triton_bufs['observation_images_normalized'])
+    tokens = torch.arange(64)[None]
+    for length, bucket in ((55, 64), (40, 48), (21, 32), (55, 64)):
+        args = dict(_images_nhwc_bf16=images, lang_tokens=tokens, noise=noise, _prompt_len=length)
+        full = m.predict_action(**args).clone()
+        assert torch.isfinite(full).all() and m._cached_prefill_bucket == bucket
+        assert torch.equal(full, m.predict_action(**args, reuse_vision=True))
+        assert torch.equal(full, m.predict_action(noise=noise, reuse_prefill=True))
+    m.set_num_steps(1)
+    assert m._cached_prefill_bucket is None
+    assert torch.isfinite(m.predict_action(**args)).all()
+
+
 @pytest.mark.parametrize('rotation', [16, 32, 64, 128])
 def test_block_hadamard_orthogonality(rotation):
     from fluxvla.ops.triton.pi05_block_weights import rotate_weight
@@ -430,6 +1104,26 @@ def test_nvfp4_weight_scale_centering_is_lossless(scale, expected_gain):
     gain = packed['encoder_ffn_down_alpha'][0] / packed['encoder_ffn_down_gx']
     assert gain.item() == expected_gain
     assert torch.equal(packed['encoder_ffn_down_block_scales'][0].float() * gain, block_scales.float())
+
+
+@_blackwell
+@pytest.mark.parametrize('backend', ['mxfp8', 'nvfp4'])
+def test_prepared_bf16_to_native_and_back(config, backend):
+    cfg = _small_config(config, width=64)
+    cfg.update(kernel_backend=backend, num_steps=1)
+    for name in ('llm_backbone', 'llm_expert'):
+        cfg[name].update(num_hidden_layers=2, head_dim=16, num_attention_heads=2, num_key_value_heads=1)
+    model = build_vla_from_cfg(cfg).eval().requires_grad_(False)
+    model.prepare_for_inference('cpu')
+    assert 'encoder_ffn_down_w' in model._triton_weights
+    model.prepare_for_inference('cuda:0')
+    key = 'encoder_ffn_down_block_w'
+    expected = model._triton_weights[key].view(torch.uint8).cpu().clone()
+    model.prepare_for_inference('cpu')
+    assert model._triton_weights['encoder_ffn_down_w'].dtype == torch.bfloat16
+    assert torch.isfinite(model._triton_weights['encoder_ffn_down_w']).all()
+    model.prepare_for_inference('cuda:0')
+    assert torch.equal(expected, model._triton_weights[key].view(torch.uint8).cpu())
 
 
 @_blackwell

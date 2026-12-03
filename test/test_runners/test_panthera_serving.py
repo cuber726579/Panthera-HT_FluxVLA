@@ -968,3 +968,82 @@ def _compare_checkpoint_predictions(policy, cfg, pi05):
     finally:
         server.close()
         thread.join()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='Requires CUDA')
+# The CPU suite excludes this checkpoint with -k 'not openpi_15000'.
+@pytest.mark.parametrize('seed', [pytest.param(7, id='openpi_15000')])
+def test_openpi_panthera_15000_rtc_kernel_parity_and_vram(seed, record_property):
+    from mmengine import Config
+    from deploy.panthera.config import ROOT
+    from fluxvla.engines.runners.serving.policy import build_policy
+
+    ckpt = ROOT / 'checkpoints/openpi_panthera_15000/model.safetensors'
+    eager_cfg_path = ROOT / 'configs/pi05/pi05_paligemma_panthera_inference.py'
+    kernel_cfg_path = ROOT / 'configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py'
+    stats = ROOT / 'checkpoints/dataset_statistics.json'
+    for path in (ckpt, eager_cfg_path, kernel_cfg_path, stats):
+        if not path.is_file():
+            pytest.skip(f'Missing Panthera acceptance asset {path}')
+
+    def build(cfg_path):
+        cfg = Config.fromfile(cfg_path)
+        dataset = cfg.inference.dataset
+        dataset.norm_stats = str(stats)
+        dataset.model_path = str(ckpt.parent)
+        for transform in dataset.transforms:
+            if transform['type'] == 'ProcessPrompts':
+                transform['model_path'] = str(ckpt.parent)
+        return build_policy(cfg, ckpt, 'cuda:0', dataset_key='inference', dtype_name='checkpoint')
+
+    rng = np.random.default_rng(seed)
+    state = np.array([.1, 1.5, 1.3, -.4, 0., .05, .5], dtype=np.float32)
+    obs = {key: rng.integers(0, 256, (480, 640, 3), dtype=np.uint8)
+           for key in ('cam_high', 'cam_left_wrist')}
+    obs.update(qpos=state, task_description='pick up the pill bottle')
+    previous = state + rng.uniform(-.08, .08, size=(50, 7)).astype(np.float32)
+    prefix = dict(actions=previous, prefix_len=4, config=dict(method='prefix'))
+    modes = dict(none=None, prefix=prefix)
+
+    policy = build(eager_cfg_path)
+    try:
+        assert policy.metadata['model'] == 'PI05FlowMatching'
+        references = {mode: policy.predict_action(obs, seed=seed, rtc=rtc)[0]
+                      for mode, rtc in modes.items()}
+    finally:
+        del policy
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    torch.cuda.reset_peak_memory_stats()
+    kernel_policy = build(kernel_cfg_path)
+    try:
+        assert kernel_policy.metadata['model'] == 'PI05FlowMatchingRTCInference'
+        for rtc in modes.values():
+            kernel_policy.predict_action(obs, seed=seed, rtc=rtc)
+        outputs = {}
+        for mode, rtc in modes.items():
+            outputs[mode], infer_s = kernel_policy.predict_action(obs, seed=seed, rtc=rtc)
+            record_property(f'{mode}_infer_s', infer_s)
+            record_property(f'{mode}_model_infer_s', kernel_policy.last_timings['model_infer_s'])
+            record_property(f'{mode}_total_s', kernel_policy.last_timings['total_s'])
+        peak_bytes = torch.cuda.max_memory_allocated()
+    finally:
+        del kernel_policy
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    record_property('peak_allocated_bytes', peak_bytes)
+    assert peak_bytes < 10.5 * (1024 ** 3), f'Peak GPU allocation {peak_bytes / 1024 ** 3:.3f} GiB'
+    for mode, actions in outputs.items():
+        reference = references[mode]
+        assert actions.shape == reference.shape == (50, 7)
+        assert np.isfinite(actions).all() and np.isfinite(reference).all()
+        if mode == 'prefix':
+            np.testing.assert_allclose(actions[:4], previous[:4], atol=1e-2, rtol=0)
+            np.testing.assert_allclose(reference[:4], previous[:4], atol=1e-2, rtol=0)
+        norm_product = np.linalg.norm(actions) * np.linalg.norm(reference)
+        cosine = np.dot(actions.ravel(), reference.ravel()) / norm_product
+        mae = np.mean(np.abs(actions - reference))
+        assert cosine > .995, f'{mode} cosine similarity {cosine:.6f}'
+        assert mae < .03, f'{mode} mean absolute error {mae:.6f}'

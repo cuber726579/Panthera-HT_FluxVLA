@@ -795,3 +795,66 @@ def test_mit_stiction_homing_succeeds_with_dagger_tolerance_and_reports_diagnost
             robot.home()
         finally:
             robot.close(return_to_zero=False)
+
+
+def test_leader_homing_is_slow_smooth_and_synced_with_follower():
+    cfg = config('robot.return_zero_velocity=0.3', 'robot.command_velocity=0.3',
+                 'robot.command_acceleration=1.5', 'dagger.align_velocity=1.0')
+    divisor = cfg.dagger.servo_hz // cfg.robot.control_hz
+    dt_l = 1.0 / cfg.dagger.servo_hz
+    dt_f = 1.0 / cfg.robot.control_hz
+
+    # Case 1: Both arms start from the same non-zero pose -> move in lockstep at <= 0.3 rad/s.
+    ctrl = control(cfg)
+    now = time.monotonic_ns()
+    start = np.array([-.3, 1.2, .9, -.2, .1, -.1, .8])
+    ctrl.q = start.copy()
+    ctrl.leader_target = start.copy()
+    ctrl.change('HOMING', now)
+    leader = SimulatedLeaderBackend(cfg, False)
+    leader.q = start.copy()
+    max_leader_vel = 0.0
+    max_desync = 0.0
+    prev_target = start.copy()
+    for step in range(int(6.0 * cfg.robot.control_hz)):
+        ctrl.follower_tick(now + step * ctrl.buffer.period_ns, ctrl.q.copy(), leader.q, False,
+                           home_follower=True, leader_active=True)
+        for _ in range(divisor):
+            ctrl.leader_tick(leader, leader.q, np.zeros(7), ctrl.q, home_follower=True)
+            vel = np.max(np.abs(ctrl.leader_target[:6] - prev_target[:6])) / dt_l
+            max_leader_vel = max(max_leader_vel, vel)
+            prev_target = ctrl.leader_target.copy()
+            leader.q = ctrl.leader_target.copy()
+        max_desync = max(max_desync, float(np.max(np.abs(ctrl.q[:6] - ctrl.leader_target[:6]))))
+    assert max_leader_vel <= cfg.robot.return_zero_velocity + 1e-6
+    assert max_desync < 0.02
+    np.testing.assert_allclose(ctrl.q[:6], 0.0, atol=1e-9)
+    np.testing.assert_allclose(ctrl.leader_target[:6], 0.0, atol=1e-9)
+
+    # Case 2: Leader closer to zero (0.6 rad) than follower (1.2 rad) -> leader slows to ~0.15 rad/s and finishes together.
+    ctrl2 = control(cfg)
+    f_start = np.array([0., 1.2, 0., 0., 0., 0., .5])
+    l_start = np.array([0., .6, 0., 0., 0., 0., .5])
+    ctrl2.q = f_start.copy()
+    ctrl2.leader_target = l_start.copy()
+    ctrl2.change('HOMING', now)
+    leader2 = SimulatedLeaderBackend(cfg, False)
+    leader2.q = l_start.copy()
+    f_done = l_done = None
+    max_l2_vel = 0.0
+    prev_l2 = l_start.copy()
+    for step in range(int(6.0 * cfg.robot.control_hz)):
+        ctrl2.follower_tick(now + step * ctrl2.buffer.period_ns, ctrl2.q.copy(), leader2.q, False,
+                            home_follower=True, leader_active=True)
+        for _ in range(divisor):
+            ctrl2.leader_tick(leader2, leader2.q, np.zeros(7), ctrl2.q, home_follower=True)
+            max_l2_vel = max(max_l2_vel, float(np.max(np.abs(ctrl2.leader_target[:6] - prev_l2[:6])) / dt_l))
+            prev_l2 = ctrl2.leader_target.copy()
+            leader2.q = ctrl2.leader_target.copy()
+        if f_done is None and np.max(np.abs(ctrl2.q[:6])) <= 1e-9:
+            f_done = step * dt_f
+        if l_done is None and np.max(np.abs(ctrl2.leader_target[:6])) <= 1e-9:
+            l_done = step * dt_f
+    assert max_l2_vel <= 0.15 + 1e-6
+    assert f_done is not None and l_done is not None
+    assert abs(f_done - l_done) < 0.25

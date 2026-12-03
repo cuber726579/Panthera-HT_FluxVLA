@@ -24,6 +24,8 @@ class DualControl:
                                        config.trajectory.horizon)
         self.q = self.leader_target = None
         self.v = np.zeros(6)
+        self.leader_v = np.zeros(6)
+        self._homing_follower_speed = self._homing_leader_speed = None
         self.episode = None
         self.mode, self.reason = 'HOLD', ''
         self.step = self.segment = self.plan = 0
@@ -44,6 +46,8 @@ class DualControl:
         self.buffer.clear()
         self.mode, self.reason, self.entered = mode, reason, now
         self.grab_since = self.diverged_since = None
+        self.leader_v = np.zeros(6)
+        self._homing_follower_speed = self._homing_leader_speed = None
 
     def begin(self, episode, now):
         if episode not in ('teleop', 'dagger'):
@@ -119,8 +123,25 @@ class DualControl:
         self._was_mit_human = True
         return q
 
+    def _homing_speeds(self, home_follower, leader_active=True):
+        if self._homing_follower_speed is not None and self._homing_leader_speed is not None:
+            return self._homing_follower_speed, self._homing_leader_speed
+        v_home = min(self.r.return_zero_velocity, self.r.command_velocity,
+                     self.r.max_joint_step * self.r.control_hz)
+        v_f = v_l = v_home
+        if home_follower and leader_active and self.q is not None and self.leader_target is not None:
+            d_f = float(np.max(np.abs(self.q[:6])))
+            d_l = float(np.max(np.abs(self.leader_target[:6] - self.d.leader_rest_pose)))
+            if d_f > 1e-6 and d_l > 1e-6:
+                if d_l < d_f:
+                    v_l = v_home * (d_l / d_f)
+                elif d_f < d_l:
+                    v_f = v_home * (d_f / d_l)
+        self._homing_follower_speed, self._homing_leader_speed = v_f, v_l
+        return v_f, v_l
+
     def follower_tick(self, now, measured, leader, dry_run, *, leader_vel=None, follower_vel=None,
-                      home_follower=True, open_gripper=False):
+                      home_follower=True, open_gripper=False, leader_active=True):
         if self.q is None:
             if np.any(measured < self.limits.lower) or np.any(measured > self.limits.upper):
                 raise ValueError('Follower initial pose outside dual-arm limits')
@@ -171,10 +192,10 @@ class DualControl:
                     self.change('HOLD', now, 'align_timeout')
                     source = 'hold'
             elif self.mode == 'HOMING' and home_follower:
+                v_f, _ = self._homing_speeds(home_follower, leader_active)
                 q = self.q.copy()
                 q[:6], v = acceleration_step(np.zeros(6), self.q[:6], self.v, dt=1/self.r.control_hz,
-                    max_velocity=min(self.r.return_zero_velocity, self.r.command_velocity,
-                                     self.r.max_joint_step * self.r.control_hz),
+                    max_velocity=v_f,
                     acceleration=self.r.command_acceleration, lower=self.policy.lower, upper=self.policy.upper)
                 self.policy.validate(q, v, self.q, self.v, feedback)
             elif self.mode == 'HOLD' and open_gripper:
@@ -200,21 +221,49 @@ class DualControl:
         self.step += 1
         return event
 
-    def leader_tick(self, backend, q, v, measured, *, follower_gripper_torque=None):
+    def leader_tick(self, backend, q, v, measured, *, follower_gripper_torque=None, home_follower=True):
         if self.leader_target is None:
             self.leader_target = q.copy()
+        if self.mode != 'HOMING':
+            self.leader_v = np.zeros(6)
+            self._homing_follower_speed = self._homing_leader_speed = None
         if self.mode == 'HUMAN' or self.mode == 'POLICY' and not self.d.shadow_track:
             torque = follower_gripper_torque if self.mode == 'HUMAN' and self.mit_teleop else None
             backend.send_gravity_comp(v, follower_gripper_torque=torque)
             self.leader_target = q.copy()
             return
-        if self.mode == 'HOMING' or self.parked:
+        if self.mode == 'HOMING':
+            _, v_l = self._homing_speeds(home_follower, getattr(backend, 'active', True))
+            rest = np.clip(np.asarray(self.d.leader_rest_pose, dtype=np.float64),
+                           self.policy.lower, self.policy.upper)
+            q_arm, self.leader_v = acceleration_step(
+                rest,
+                np.clip(self.leader_target[:6], self.policy.lower, self.policy.upper),
+                self.leader_v,
+                dt=1 / self.d.servo_hz,
+                max_velocity=v_l,
+                acceleration=self.r.command_acceleration,
+                lower=self.policy.lower,
+                upper=self.policy.upper,
+            )
+            grip_inc = v_l / self.d.servo_hz
+            q_grip = float(np.clip(
+                self.leader_target[6] + np.clip(measured[6] - self.leader_target[6], -grip_inc, grip_inc),
+                self.limits.lower[6], self.limits.upper[6],
+            ))
+            self.leader_target = np.r_[q_arm, q_grip]
+            backend.send_impedance(self.leader_target, self.d.shadow_kp, self.d.shadow_kd, None)
+            return
+        if self.parked:
             desired = np.r_[self.d.leader_rest_pose, measured[6]]
+            speed = min(self.r.return_zero_velocity, self.r.command_velocity,
+                        self.r.max_joint_step * self.r.control_hz)
         elif self.mode == 'POLICY':
             desired = self.q
+            speed = self.d.shadow_velocity
         else:
             desired = np.r_[measured[:6], self.q[6]]
-        speed = self.d.align_velocity if self.mode in ('ALIGNING', 'HOMING') else self.d.shadow_velocity
+            speed = self.d.align_velocity if self.mode == 'ALIGNING' else self.d.shadow_velocity
         increment = speed / self.d.servo_hz
         self.leader_target = np.clip(self.leader_target + np.clip(desired - self.leader_target, -increment, increment),
                                      self.limits.lower, self.limits.upper)
@@ -281,7 +330,7 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                         opening = transition is not None and transition[0] == 'open_gripper'
                         event = ctrl.follower_tick(now, measured, lq, dry_run, leader_vel=lv,
                                                    follower_vel=follower.v, home_follower=home_follower,
-                                                   open_gripper=opening)
+                                                   open_gripper=opening, leader_active=leader.active)
                         hardware_call = True
                         if ctrl.mit_teleop and ctrl.mode == 'HUMAN' and transition is None:
                             follower.send_mit(ctrl.q, lv, d)
@@ -315,7 +364,8 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                         follower.send_mit(q_sub, vel_sub, d)
                         hardware_call = False
                     hardware_call = True
-                    ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=follower.tau[6])
+                    ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=follower.tau[6],
+                                     home_follower=home_follower)
                     hardware_call = False
                     if index == 0:
                         finished = False

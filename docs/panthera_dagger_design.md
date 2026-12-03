@@ -100,7 +100,7 @@ stateDiagram-v2
 | `HUMAN` | 目标 = 主臂实测（截至限位交集）→ **人工投影**（只截断，`teleop_velocity / teleop_acceleration`）→ 下发 | 零刚度重力 + 摩擦补偿（`kp=kd=0`）+ 夹爪 MIT 弹簧（复用 `5_teleop_control.py` 参数） | 暂停推理；`action_source=human`, `is_intervention=true` |
 | `HANDING_BACK` | 制动到零速保持 | 软阻抗保持在从臂位姿 | 停稳后用最新观测提交 `prefix_len=0` 推理；新块安装后回 `POLICY`；`action_source=braking`（导出默认排除） |
 | `HOLD` | 保持当前目标 | 软阻抗保持在从臂位姿 | 显示原因（偏差超限 / 对齐超时 / 回合结束）；`action_source=hold` |
-| `HOMING` | 按配置平滑回零或制动后保持原位 | 正常关闭时主动主臂回到 `leader_rest_pose`（默认零位），稳定后双臂停机 | 停止录制 |
+| `HOMING` | 按配置平滑回零或制动后保持原位 | 使用与从臂一致的 `return_zero_velocity` 与 `command_acceleration` 加速度平滑回零，并在双臂同时回零时按行程比例同步速度、同步到位 | 停止录制 |
 
 ### 3.3 接管、跟踪与停机规则
 

@@ -43,7 +43,7 @@ class MotorFeedback:
         self.updated[(stamps > 0) & (stamps != self.stamps)] = now
         self.stamps = stamps
         if np.any(now - self.updated > self.timeout):
-            raise TimeoutError('Motor feedback stopped updating')
+            return None
         return states if np.all(stamps > 0) else None
 
 

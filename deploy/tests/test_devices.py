@@ -149,8 +149,7 @@ def test_serial_preflight_and_read_only_feedback():
     fake.gripper_control.assert_not_called()
     fake.set_stop.assert_not_called()
     backend.monitor.updated[2] -= .51
-    with pytest.raises(TimeoutError):
-        backend.feedback(None)
+    assert backend.feedback(None) is None
     motors[1].fault = 1
     with pytest.raises(RuntimeError, match='fault'):
         backend.feedback(None)

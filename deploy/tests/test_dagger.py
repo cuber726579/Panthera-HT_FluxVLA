@@ -242,8 +242,7 @@ def test_leader_watchdog_compensation_and_readonly():
     driver.hold_here()
     device.gripper_control_MIT.assert_called_once_with(.1, 0, 0., .2, .02, send=False)
     driver.monitor.updated[3] -= 1
-    with pytest.raises(TimeoutError):
-        driver.feedback()
+    assert driver.feedback() is None
     device.gripper_control_MIT.return_value = False
     with pytest.raises(RuntimeError, match='rejected'):
         driver.hold_here()

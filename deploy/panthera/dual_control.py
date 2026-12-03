@@ -246,6 +246,7 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
         index = 0
         next_follower = tick
         transition = measured = deferred = settled = mit_interp = None
+        feedback_paused, resume_mode = False, None
         home_follower = park_leader = False
         while True:
             now = time.monotonic_ns()
@@ -254,13 +255,20 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                 mit_active = ctrl.mit_all or mit_human
                 hardware_call = True
                 sample = leader.feedback()
-                if sample is None and ctrl.q is not None:
-                    raise RuntimeError('Lost initialized leader feedback')
                 if index == 0 or mit_active:
                     measured = follower.feedback(ctrl.q)
-                    if measured is None and ctrl.q is not None:
-                        raise RuntimeError('Lost initialized follower feedback')
                 hardware_call = False
+                if sample is not None and measured is not None and feedback_paused:
+                    if ctrl.episode and transition is None:
+                        ctrl.q = measured.copy()
+                        ctrl.v = np.zeros(6)
+                        if resume_mode == 'POLICY':
+                            ctrl.change('POLICY', now)
+                        elif resume_mode in ('HUMAN', 'ALIGNING'):
+                            ctrl.change('ALIGNING', now)
+                        elif resume_mode == 'HANDING_BACK':
+                            ctrl.change('HANDING_BACK', now)
+                    feedback_paused, resume_mode = False, None
                 if sample is not None and measured is not None and (ctrl.q is not None or index == 0):
                     lq, lv = sample
                     if index == 0:
@@ -357,6 +365,27 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                                 break
                             pipe.send((ident, ctrl.step))
                             transition = None
+                elif ctrl.q is not None:
+                    # A stale feedback sample pauses episode progression, but the
+                    # controller process must keep sending a hold command. Exiting
+                    # destroys the SDK objects, whose configured destructor can
+                    # release the motor brake.
+                    if not feedback_paused:
+                        feedback_paused = True
+                        resume_mode = ctrl.mode
+                        if ctrl.episode and transition is None:
+                            ctrl.change('HOLD', time.monotonic_ns(), 'feedback_stale')
+                    hold_q = measured if measured is not None else follower.q
+                    if hold_q is not None and (index == 0 or mit_active):
+                        if ctrl.mit_all or (resume_mode == 'HUMAN' and ctrl.mit_teleop):
+                            follower.send_mit(hold_q, np.zeros(7), d)
+                        else:
+                            follower.send(hold_q, np.zeros(6), False)
+                    if leader.q is not None:
+                        leader.hold_here()
+                    with lock:
+                        state['control_mode'] = ctrl.mode
+                        state['hold_reason'] = ctrl.reason
                 index = (index + 1) % divisor
                 tick += period
                 if tick <= time.monotonic_ns():

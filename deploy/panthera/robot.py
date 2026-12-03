@@ -231,6 +231,7 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
         phase, transition, settled = Health.STARTING, None, None
         go_home = False
         plan = 0
+        feedback_stale = False
         tick = time.monotonic_ns()
         next_control_tick = tick
         while True:
@@ -238,8 +239,20 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
             if now >= tick:
                 measured = backend.feedback(target)
                 if measured is None and target is not None:
-                    raise RuntimeError('Lost initialized feedback')
+                    if not feedback_stale:
+                        buffer.clear()
+                        mit_interp = None
+                        feedback_stale = True
+                    if mit_all:
+                        backend.send_mit(target, np.zeros(7), mit_params)
+                    else:
+                        backend.send(target, np.zeros(6), False)
                 if measured is not None:
+                    if feedback_stale:
+                        buffer.clear()
+                        target, velocity = measured.copy(), np.zeros(6)
+                        mit_interp = None
+                        feedback_stale = False
                     if np.any(measured[:6] < safety.lower) or np.any(measured[:6] > safety.upper):
                         raise ValueError('Measured joints outside hard limits')
                     if index == 0:
@@ -353,7 +366,8 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                 pipe.send((ident, (reservation, target.copy(), measured.copy())))
             elif op == 'submit':
                 reservation, actions, limit = args
-                accepted = buffer.install(reservation, actions, target, velocity, next_tick=next_control_tick, limit=limit)
+                accepted = (False if feedback_stale else
+                            buffer.install(reservation, actions, target, velocity, next_tick=next_control_tick, limit=limit))
                 with lock:
                     state['remaining'], state['resync'] = len(buffer.points), buffer.resync
                 plan += int(accepted)

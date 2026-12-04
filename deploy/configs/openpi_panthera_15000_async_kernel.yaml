@@ -49,12 +49,10 @@ cameras:
   camera_warmup_frames: 15
 trajectory:
   inference_mode: async
-  execute_steps: 10  # 30 Hz 下每 333 ms 触发一次推理（3 Hz）。
+  execute_steps: 15  # 30 Hz 下默认每 15 步刷新一次（2 Hz）；按需通过 --set trajectory.execute_steps=8/10 调整。
   rtc_method: prefix
   rtc_delay_steps: 0
-  # Round 2 的 10 步 prefix 直调均值为 89.00 ms，IPC 均值 / P95 为 93.40 / 96.02 ms。
-  # 300 步模拟闭环的异步均值 / P95 为 99.08 / 103.28 ms，25/25 个续接块均预留 6 步。
-  rtc_initial_delay_s: 0.105  # ceil(0.105 × 30) + 2 = 6，与闭环一致。仅按 IPC P95 折算为 5 步。
+  rtc_initial_delay_s: 0.060  # 可选参考值：0.060（fp8/mxfp8/nvfp4，4步），0.105（cublas，6步）；warmup 后按实测 P95 自动更新。
   rtc_margin_steps: 2
   rtc_decay_steps: 8
   rtc_guidance_weight: 5.0
@@ -63,7 +61,7 @@ policy:
   checkpoint: ${ROOT}/checkpoints/openpi_panthera_15000/model.safetensors
   policy_timeout_s: 30
   model_config: ${ROOT}/configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py
-  kernel_backend: cublas  # Round 2 BF16 cuBLAS，使用 Split-KV 注意力。
+  kernel_backend: mxfp8  # 可选：cublas | triton_legacy | fp8 | fp8_prefill | mxfp8 | nvfp4
   statistics: ${ROOT}/checkpoints/dataset_statistics.json
   tokenizer_root: ${ROOT}/checkpoints/openpi_panthera_15000
   param_dtype: checkpoint

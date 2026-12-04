@@ -95,9 +95,10 @@ def test_panthera_kernel_config(config):
     assert config.inference.dataset.transforms == transforms
 
 
-@pytest.mark.parametrize('backend', ['fp8', 'mxfp8', 'nvfp4'])
-def test_panthera_fp8_config(config, backend):
-    cfg = Config.fromfile(CONFIG_DIR / f'pi05_paligemma_panthera_rtc_{backend}_inference.py')
+@pytest.mark.parametrize('backend', ['cublas', 'triton_legacy', 'fp8', 'fp8_prefill', 'mxfp8', 'nvfp4'])
+def test_panthera_rtc_kernel_backend_override(config, backend):
+    cfg = Config.fromfile(CONFIG_DIR / 'pi05_paligemma_panthera_rtc_kernel_inference.py')
+    cfg.merge_from_dict({'inference_model.kernel_backend': backend})
     assert cfg.inference_model == dict(config.inference_model, kernel_backend=backend)
     assert cfg.inference == config.inference
 

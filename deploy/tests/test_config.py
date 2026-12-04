@@ -196,49 +196,51 @@ def test_server_command_for_pi05_variants(model):
     assert env['QWEN3VL_PATH'] == '/data/tokenizer'
 
 
-def _check_deploy_profile(preset, backend, *, execute_steps, delay, ipc_p95_ms, ipc_prefix,
-                          closed_loop_p95_ms, closed_loop_prefix):
+def _check_deploy_profile(backend, *, ipc_p95_ms, ipc_prefix, closed_loop_p95_ms, closed_loop_prefix,
+                          overrides=()):
     from deploy.panthera.trajectory import DelayBudget
 
-    cfg = DeployConfig.load(DEFAULT_CONFIG.with_name(f'openpi_panthera_15000_async_{preset}.yaml'), environ={})
-    assert Path(cfg.policy.model_config).name == f'pi05_paligemma_panthera_rtc_{preset}_inference.py'
+    cfg = DeployConfig.load(DEFAULT_CONFIG.with_name('openpi_panthera_15000_async_kernel.yaml'),
+                            overrides=overrides, environ={})
+    assert Path(cfg.policy.model_config).name == 'pi05_paligemma_panthera_rtc_kernel_inference.py'
     assert cfg.policy.kernel_backend == backend
+    command, _ = build_serve_command(cfg.policy, executable='python', device='cuda:0')
+    assert f'inference_model.kernel_backend={backend}' in command
     assert cfg.policy.endpoint == 'ipc:///tmp/panthera_pi05.sock'
     assert cfg.policy.denoise_steps == 10 and cfg.robot.control_hz == 30
     trajectory = cfg.trajectory
     assert (trajectory.inference_mode, trajectory.rtc_method) == ('async', 'prefix')
-    assert trajectory.execute_steps == execute_steps
-    assert (trajectory.rtc_initial_delay_s, trajectory.rtc_margin_steps) == (delay, 2)
-    for samples, expected in (((), closed_loop_prefix), ((ipc_p95_ms / 1000,), ipc_prefix),
+    assert trajectory.execute_steps == 15
+    assert (trajectory.rtc_initial_delay_s, trajectory.rtc_margin_steps) == (0.060, 2)
+    for samples, expected in (((), 4), ((ipc_p95_ms / 1000,), ipc_prefix),
                               ((closed_loop_p95_ms / 1000,), closed_loop_prefix)):
         budget = DelayBudget(cfg.robot.control_hz, trajectory.rtc_initial_delay_s, trajectory.rtc_margin_steps,
                              trajectory.rtc_delay_steps, warmup=samples)
         assert budget.steps() == expected
 
 
-def test_cublas_deploy_profile():
-    # This preset retains its Round 2 calibration.
-    _check_deploy_profile('kernel', 'cublas', execute_steps=10, delay=.105, ipc_p95_ms=96.02, ipc_prefix=5,
-                          closed_loop_p95_ms=103.28, closed_loop_prefix=6)
-
-
 # Round 3 SHM IPC and asynchronous 300-command P95, in milliseconds.
-def test_fp8_deploy_profile():
-    _check_deploy_profile('fp8', 'fp8', execute_steps=8, delay=0.060,
-                          ipc_p95_ms=51.617486705072224, ipc_prefix=4,
-                          closed_loop_p95_ms=56.59530212869868, closed_loop_prefix=4)
-
-
-def test_mxfp8_deploy_profile():
-    _check_deploy_profile('mxfp8', 'mxfp8', execute_steps=8, delay=0.060,
-                          ipc_p95_ms=42.778771405573934, ipc_prefix=4,
+def test_mxfp8_default_deploy_profile():
+    _check_deploy_profile('mxfp8', ipc_p95_ms=42.778771405573934, ipc_prefix=4,
                           closed_loop_p95_ms=48.1590740266256, closed_loop_prefix=4)
 
 
+def test_cublas_deploy_profile():
+    _check_deploy_profile('cublas', ipc_p95_ms=83.64, ipc_prefix=5,
+                          closed_loop_p95_ms=87.86, closed_loop_prefix=5,
+                          overrides=('policy.kernel_backend=cublas',))
+
+
+def test_fp8_deploy_profile():
+    _check_deploy_profile('fp8', ipc_p95_ms=51.617486705072224, ipc_prefix=4,
+                          closed_loop_p95_ms=56.59530212869868, closed_loop_prefix=4,
+                          overrides=('policy.kernel_backend=fp8',))
+
+
 def test_nvfp4_deploy_profile():
-    _check_deploy_profile('nvfp4', 'nvfp4', execute_steps=8, delay=0.060,
-                          ipc_p95_ms=35.78130380483344, ipc_prefix=4,
-                          closed_loop_p95_ms=40.861515677534044, closed_loop_prefix=4)
+    _check_deploy_profile('nvfp4', ipc_p95_ms=35.78130380483344, ipc_prefix=4,
+                          closed_loop_p95_ms=40.861515677534044, closed_loop_prefix=4,
+                          overrides=('policy.kernel_backend=nvfp4',))
 
 
 @pytest.mark.parametrize('backend', ['', 'cublas', 'triton_legacy', 'fp8', 'fp8_prefill', 'mxfp8', 'nvfp4'])
@@ -513,15 +515,14 @@ def test_benchmark_round3_preset_discovery(tmp_path, monkeypatch):
     from scripts import benchmark_panthera_pi05 as bench
 
     monkeypatch.chdir(tmp_path)
-    configs = tmp_path / 'deploy/configs'
-    configs.mkdir(parents=True)
-    for name in ('mxfp8', 'nvfp4'):
-        (configs / f'openpi_panthera_15000_async_{name}.yaml').touch()
     for argv, expected in [([], True), (['--fp8-config=custom.yaml'], False),
                            (['--fp8-config', 'custom.yaml', '--round3'], True),
                            (['--fp8-config', 'custom.yaml', '--nvfp4-config', 'q.yaml'], True)]:
         monkeypatch.setattr(sys, 'argv', ['benchmark', *argv])
-        assert bench.parse_args().round3 is expected
+        parsed = bench.parse_args()
+        assert parsed.round3 is expected
+        if not argv:
+            assert parsed.fp8_config == parsed.mxfp8_config == parsed.nvfp4_config == parsed.kernel_config
 
 
 def test_launcher_default_help_and_invalid_command(tmp_path, monkeypatch):

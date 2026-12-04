@@ -38,7 +38,7 @@ def parse_args():
     parser.add_argument('--eager-config', type=Path, default=DEFAULT_CONFIG, help='Eager deployment YAML')
     parser.add_argument('--kernel-config', type=Path, default=DEFAULT_CONFIG.with_name(
         'openpi_panthera_15000_async_kernel.yaml'), help='RTC kernel deployment YAML')
-    parser.add_argument('--fp8-config', type=Path, help='FP8 deployment YAML (default: repository FP8 preset)')
+    parser.add_argument('--fp8-config', type=Path, help='FP8 deployment YAML (default: --kernel-config)')
     parser.add_argument('--mxfp8-config', type=Path, default=None, help='MXFP8 deployment YAML (enables Round 3)')
     parser.add_argument('--nvfp4-config', type=Path, default=None, help='NVFP4 deployment YAML (enables Round 3)')
     parser.add_argument('--round3', action='store_true', help='Benchmark all seven backends and incremental controls')
@@ -52,15 +52,11 @@ def parse_args():
     parser.add_argument('--markdown', type=Path,
                         help='Markdown summary')
     args = parser.parse_args()
-    # Detect checkout-local presets before main changes cwd to resolve model assets.
-    presets = {key: Path('deploy/configs') / f'openpi_panthera_15000_async_{key}.yaml'
-               for key in ('mxfp8', 'nvfp4')}
-    args.round3 = bool(args.round3 or args.mxfp8_config or args.nvfp4_config or
-                       (args.fp8_config is None and all(path.is_file() for path in presets.values())))
-    args.fp8_config = args.fp8_config or DEFAULT_CONFIG.with_name('openpi_panthera_15000_async_fp8.yaml')
+    args.round3 = bool(args.round3 or args.mxfp8_config or args.nvfp4_config or args.fp8_config is None)
+    args.fp8_config = args.fp8_config or args.kernel_config
     if args.round3:
-        for key, local in presets.items():
-            path = getattr(args, key + '_config') or (local if local.is_file() else DEFAULT_CONFIG.with_name(local.name))
+        for key in ('mxfp8', 'nvfp4'):
+            path = getattr(args, key + '_config') or args.kernel_config
             setattr(args, key + '_config', path.expanduser().resolve())
     stem = 'panthera_15000_pi05_round3_bench' if args.round3 else 'panthera_15000_pi05_bench'
     args.output = args.output or Path('work_dirs', stem + '.json')

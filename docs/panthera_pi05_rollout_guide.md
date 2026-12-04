@@ -4,28 +4,27 @@
 
 ## 选择预设
 
-五份异步预设共用 `checkpoints/openpi_panthera_15000/model.safetensors`、同目录的 tokenizer 和 `checkpoints/dataset_statistics.json`。默认均以 30 Hz 控制，使用 10 步去噪、50 × 7 动作块、prefix RTC、2 步余量和 `prefill_interval=1`。启动脚本默认选择 Eager。
+两份异步预设共用 `checkpoints/openpi_panthera_15000/model.safetensors`、同目录的 tokenizer 和 `checkpoints/dataset_statistics.json`。默认均以 30 Hz 控制，使用 10 步去噪、50 × 7 动作块、prefix RTC、`execute_steps=15`、2 步余量和 `prefill_interval=1`。启动脚本默认选择 Eager。
 
-| 部署预设 | 模型配置 | 后端 | 默认传输 | `execute_steps` | 先验（s）/ 初始前缀（步） |
+| 部署预设 | 模型配置 | 默认后端（可覆盖） | 默认传输 | `execute_steps` | 先验（s）/ 初始前缀（步） |
 | --- | --- | --- | --- | --- | --- |
 | [openpi_panthera_15000_async.yaml](../deploy/configs/openpi_panthera_15000_async.yaml) | [pi05_paligemma_panthera_inference.py](../configs/pi05/pi05_paligemma_panthera_inference.py) | Eager | TCP | 15 | 0.25 / 10 |
-| [openpi_panthera_15000_async_kernel.yaml](../deploy/configs/openpi_panthera_15000_async_kernel.yaml) | [pi05_paligemma_panthera_rtc_kernel_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py) | `cublas` | SHM IPC | 10 | 0.105 / 6 |
-| [openpi_panthera_15000_async_fp8.yaml](../deploy/configs/openpi_panthera_15000_async_fp8.yaml) | [pi05_paligemma_panthera_rtc_fp8_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_fp8_inference.py) | `fp8` | SHM IPC | 8 | 0.060 / 4 |
-| [openpi_panthera_15000_async_mxfp8.yaml](../deploy/configs/openpi_panthera_15000_async_mxfp8.yaml) | [pi05_paligemma_panthera_rtc_mxfp8_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_mxfp8_inference.py) | `mxfp8` | SHM IPC | 8 | 0.060 / 4 |
-| [openpi_panthera_15000_async_nvfp4.yaml](../deploy/configs/openpi_panthera_15000_async_nvfp4.yaml) | [pi05_paligemma_panthera_rtc_nvfp4_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_nvfp4_inference.py) | `nvfp4` | SHM IPC | 8 | 0.060 / 4 |
+| [openpi_panthera_15000_async_kernel.yaml](../deploy/configs/openpi_panthera_15000_async_kernel.yaml) | [pi05_paligemma_panthera_rtc_kernel_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py) | `mxfp8`（支持 `cublas` / `triton_legacy` / `fp8` / `fp8_prefill` / `nvfp4`） | SHM IPC | 15 | 0.060 / 4 |
 
-- **MXFP8** 适合优先考虑动作一致性的部署。RTX 5060 Ti 上，10 步 prefix 直调均值为 41.95 ms，模拟闭环异步 P95 为 48.16 ms。
-- **NVFP4** 的对应值为 34.91 ms 和 40.86 ms。它的 FFN 旋转参数按 `seed=7` 校准，独立 `seed=19` 的最低关节 Δ 余弦为 0.558927，同一对照下 MXFP8 为 0.971941。实机任务成功率仍待验证。[各轮基准、七项瀑布与验收结果](./panthera_pi05_inference_status.md)
-- Eager 默认使用本地 TCP，四份 Kernel 预设默认使用本机 `ipc:///tmp/panthera_pi05.sock` 和共享内存。复测 Triton Legacy 时选 cuBLAS 预设并添加 `--set policy.kernel_backend=triton_legacy`。复测 FP8 Prefill 时选 FP8 预设并添加 `--set policy.kernel_backend=fp8_prefill`，此时动作解码器保留 BF16。[服务参数映射](../deploy/panthera/serve.py)
+- **MXFP8**（`openpi_panthera_15000_async_kernel.yaml` 默认后端）适合优先考虑动作一致性的部署。RTX 5060 Ti 上，10 步 prefix 直调均值为 41.95 ms，模拟闭环异步 P95 为 48.16 ms。
+- **NVFP4**（`--set policy.kernel_backend=nvfp4`）的对应值为 34.91 ms 和 40.86 ms。它的 FFN 旋转参数按 `seed=7` 校准，独立 `seed=19` 的最低关节 Δ 余弦为 0.558927，同一对照下 MXFP8 为 0.971941。实机任务成功率仍待验证。[各轮基准、七项瀑布与验收结果](./panthera_pi05_inference_status.md)
+- Eager 默认使用本地 TCP，加速预设默认使用本机 `ipc:///tmp/panthera_pi05.sock` 和共享内存。切换其他加速后端时均基于 `openpi_panthera_15000_async_kernel.yaml` 添加 `--set policy.kernel_backend=<backend>`（如 `cublas`、`triton_legacy`、`fp8`、`fp8_prefill`、`nvfp4`；`fp8_prefill` 只量化视觉与语言预填充，动作解码器保留 BF16）。[服务参数映射](../deploy/panthera/serve.py)
 
 ## 启动服务与控制端
 
-在两个终端各运行一次下列配置，保持预设和覆盖参数一致。`execute_steps` 控制重新规划的名义间隔，例如 MXFP8 在 30 Hz 下每 8 步重算一次。`policy.denoise_steps` 控制每个动作块的去噪迭代次数，可选下面的一个步数覆盖项。`trajectory.prefill_interval=2` 让异步 Kernel 在完整预填充与仅解码间交替。复现 Gate 4 的交替模式时保留 10 步，选择 MXFP8 或 NVFP4。
+在两个终端各运行一次下列配置，保持预设和覆盖参数一致。`execute_steps` 控制重新规划的名义间隔（默认 15 步，可按需用 `--set trajectory.execute_steps=8` 提高刷新频率）。`policy.denoise_steps` 控制每个动作块的去噪迭代次数，`trajectory.prefill_interval=2` 让异步 Kernel 在完整预填充与仅解码间交替。复现 Gate 4 的交替模式时保留 10 步，使用默认的 `mxfp8` 或覆盖为 `nvfp4`。
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
-cfg=deploy/configs/openpi_panthera_15000_async_mxfp8.yaml
+cfg=deploy/configs/openpi_panthera_15000_async_kernel.yaml
 opts=()
+# opts+=(--set policy.kernel_backend=cublas)   # 可选：cublas | triton_legacy | fp8 | fp8_prefill | mxfp8 | nvfp4
+# opts+=(--set trajectory.execute_steps=8)
 # opts+=(--set policy.denoise_steps=8)
 # opts+=(--set policy.denoise_steps=6)
 # opts+=(--set trajectory.prefill_interval=2)
@@ -66,9 +65,6 @@ CUDA_VISIBLE_DEVICES="${PANTHERA_GPU_UUID:-0}" \
   conda run -n fluxvla python scripts/benchmark_panthera_pi05.py \
   --round3 --eager-config deploy/configs/openpi_panthera_15000_async.yaml \
   --kernel-config deploy/configs/openpi_panthera_15000_async_kernel.yaml \
-  --fp8-config deploy/configs/openpi_panthera_15000_async_fp8.yaml \
-  --mxfp8-config deploy/configs/openpi_panthera_15000_async_mxfp8.yaml \
-  --nvfp4-config deploy/configs/openpi_panthera_15000_async_nvfp4.yaml \
   --device cuda:0 --warmup 5 --runs 30 --sweep-steps 10 8 6 5 4 \
   --output "$out" --markdown "${out%.json}.md"
 ```

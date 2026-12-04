@@ -162,19 +162,16 @@ BF16 cuBLAS 的无样本先验为 6 步，25/25 个异步块实测为 5 步。FP
 
 ## 4. 部署预设与延迟先验
 
-五份 async 预设共用 `checkpoints/openpi_panthera_15000/model.safetensors`，默认均为 10 步去噪、50 × 7 动作块、30 Hz 控制、prefix RTC、2 步余量和 `prefill_interval=1`。启动器默认加载 Eager。表中“初始前缀”由尚无延迟样本时的先验折算，实测稳态前缀见 Gate 4。
+两份 async 预设共用 `checkpoints/openpi_panthera_15000/model.safetensors`，默认均为 10 步去噪、50 × 7 动作块、30 Hz 控制、prefix RTC、`execute_steps=15`、2 步余量和 `prefill_interval=1`。启动器默认加载 Eager。表中“初始前缀”仅用于 warmup 前的先验折算，warmup 后自动按实测 P95 更新（Gate 4 历史评测时 BF16 / 低精度曾分别设置 `execute_steps=10 / 8`，详见汇总 JSON）。
 
-| 部署预设 | 模型配置 | 后端 | 默认传输 | `execute_steps` | 先验（s）/ 初始前缀（步） |
+| 部署预设 | 模型配置 | 默认后端（可覆盖） | 默认传输 | `execute_steps` | 先验（s）/ 初始前缀（步） |
 | --- | --- | --- | --- | --- | --- |
 | [openpi_panthera_15000_async.yaml](../deploy/configs/openpi_panthera_15000_async.yaml) | [pi05_paligemma_panthera_inference.py](../configs/pi05/pi05_paligemma_panthera_inference.py) | Eager | TCP | 15 | 0.25 / 10 |
-| [openpi_panthera_15000_async_kernel.yaml](../deploy/configs/openpi_panthera_15000_async_kernel.yaml) | [pi05_paligemma_panthera_rtc_kernel_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py) | `cublas` | SHM IPC | 10 | 0.105 / 6 |
-| [openpi_panthera_15000_async_fp8.yaml](../deploy/configs/openpi_panthera_15000_async_fp8.yaml) | [pi05_paligemma_panthera_rtc_fp8_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_fp8_inference.py) | `fp8` | SHM IPC | 8 | 0.060 / 4 |
-| [openpi_panthera_15000_async_mxfp8.yaml](../deploy/configs/openpi_panthera_15000_async_mxfp8.yaml) | [pi05_paligemma_panthera_rtc_mxfp8_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_mxfp8_inference.py) | `mxfp8` | SHM IPC | 8 | 0.060 / 4 |
-| [openpi_panthera_15000_async_nvfp4.yaml](../deploy/configs/openpi_panthera_15000_async_nvfp4.yaml) | [pi05_paligemma_panthera_rtc_nvfp4_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_nvfp4_inference.py) | `nvfp4` | SHM IPC | 8 | 0.060 / 4 |
+| [openpi_panthera_15000_async_kernel.yaml](../deploy/configs/openpi_panthera_15000_async_kernel.yaml) | [pi05_paligemma_panthera_rtc_kernel_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py) | `mxfp8`（支持 `cublas` / `triton_legacy` / `fp8` / `fp8_prefill` / `nvfp4`） | SHM IPC | 15 | 0.060 / 4 |
 
-Eager 使用 `PI05FlowMatching` 和 `tcp://127.0.0.1:5555`。四份 Kernel 预设使用 `PI05FlowMatchingRTCInference` 和本机 `ipc:///tmp/panthera_pi05.sock`，未压缩的大数组通过共享内存传输。复测 Triton Legacy 时在 `_kernel.yaml` 上添加 `--set policy.kernel_backend=triton_legacy`。复测 FP8 Prefill 时在 `_fp8.yaml` 上添加 `--set policy.kernel_backend=fp8_prefill`，只量化视觉与语言预填充，动作解码器保留 BF16。[配置加载](../deploy/panthera/config.py) · [服务参数映射](../deploy/panthera/serve.py)
+Eager 使用 `PI05FlowMatching` 和 `tcp://127.0.0.1:5555`。加速预设使用 `PI05FlowMatchingRTCInference` 和本机 `ipc:///tmp/panthera_pi05.sock`，未压缩的大数组通过共享内存传输。切换其他加速后端时，在 `openpi_panthera_15000_async_kernel.yaml` 上通过 `--set policy.kernel_backend=<backend>` 覆盖即可（例如 `cublas`、`triton_legacy`、`fp8`、`fp8_prefill`、`nvfp4`）。[配置加载](../deploy/panthera/config.py) · [服务参数映射](../deploy/panthera/serve.py)
 
-`execute_steps` 是策略重新规划的名义间隔。MXFP8 和 NVFP4 每 8 个控制步刷新一次，名义频率为 3.75 Hz。`policy.denoise_steps` 控制一次推理的迭代次数，`trajectory.prefill_interval` 控制几次请求刷新一次视觉语言前缀。
+`execute_steps` 是策略重新规划的名义间隔（默认 15 步，按需可用 `--set trajectory.execute_steps=8` 提高刷新频率至 3.75 Hz）。`policy.denoise_steps` 控制一次推理的迭代次数，`trajectory.prefill_interval` 控制几次请求刷新一次视觉语言前缀。
 
 ## 5. Round 3 验收汇总（Gate 1–4）
 

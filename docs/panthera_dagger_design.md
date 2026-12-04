@@ -100,7 +100,7 @@ stateDiagram-v2
 | 状态 | 从臂 | 主臂 | 策略与记录 |
 | :--- | :--- | :--- | :--- |
 | `POLICY` | 执行 `TrajectoryBuffer`（`async + RTC`） | **软阻抗影子跟随**：MIT `pos_vel_tqe_kp_kd(target, 0, tau_gra + tau_fric, shadow_kp, shadow_kd)`，目标为从臂已下发目标（截至主臂限位），按 `shadow_velocity` 限速；刚度低，人手可轻松推动 | 正常推理；`action_source=policy` |
-| `ALIGNING` | 清空 `TrajectoryBuffer` 并制动到零速保持 | 以阻抗控制按 `align_velocity` 移动到从臂当前位姿 | 取消在途推理；`action_source=aligning`（导出默认排除） |
+| `ALIGNING` | 清空 `TrajectoryBuffer` 并制动到零速保持 | 以增强阻抗（`align_kp_scale × shadow_kp/kd`）按 `align_velocity` 移动到从臂当前位姿，抑制大臂前探重力静差 | 取消在途推理；`action_source=aligning`（导出默认排除）；超时切 `HOLD` 并输出各关节 `L-F` 偏差与按空格重连提示 |
 | `ARMED` | 保持零速不动 | 以轻刚度阻抗（`armed_kp_scale × shadow_kp/kd` + 重力/摩擦补偿）锁在对齐锚点，脱手防下垂；在 180 Hz 伺服环检测到关节/夹爪位移超阈值并持续 `armed_motion_time_s` 后当拍切入 `HUMAN` 并释放阻抗 | 暂停推理；`action_source=armed`, `is_intervention=false`（导出自动排除）；`dagger` 下再次触发可直接交还 `POLICY` |
 | `HUMAN` | 目标 = 主臂实测（截至限位交集）→ **人工投影**（只截断，`teleop_velocity / teleop_acceleration`）→ 下发 | 零刚度重力 + 摩擦补偿（`kp=kd=0`）+ 夹爪 MIT 弹簧（复用 `5_teleop_control.py` 参数） | 暂停推理；`action_source=human`, `is_intervention=true` |
 | `HANDING_BACK` | 制动到零速保持 | 软阻抗保持在从臂位姿 | 停稳后用最新观测提交 `prefix_len=0` 推理；新块安装后回 `POLICY`；`action_source=braking`（导出默认排除） |
@@ -140,7 +140,7 @@ stateDiagram-v2
 | `shadow_kp` / `shadow_kd` | `[4,8,8,4,3,0.5]` / `[0.4,0.8,0.8,0.4,0.3,0.05]` | 软阻抗 |
 | `align_velocity` | `0.5` | 主臂对齐速度 |
 | `align_tolerance_rad` | `0.05` | |
-| `align_timeout_s` | `5.0` | |
+| `align_timeout_s` / `align_kp_scale` | `5.0` / `1.5` | 对齐超时与对齐阶段主臂阻抗放大系数（YAML 默认 `align_tolerance_rad=0.12`） |
 | `wait_for_leader_motion` | `true` | 对齐完成后先进入 `ARMED` 等待主臂移动再开始 `HUMAN` 录制（`dagger` 与 `teleop` 均生效） |
 | `armed_joint_threshold_rad` / `armed_gripper_threshold_rad` | `0.025` / `0.05` | `ARMED -> HUMAN` 关节/夹爪位移触发阈值（rad，180 Hz 伺服环检测） |
 | `armed_motion_time_s` / `armed_kp_scale` | `0.02` / `0.5` | 180 Hz 位移去抖时长（s）与 `ARMED` 阶段主臂阻抗缩放系数（防下垂） |

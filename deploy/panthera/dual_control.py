@@ -224,6 +224,10 @@ class DualControl:
             source = 'braking' if v.any() or self.mode == 'HANDING_BACK' else self.mode.lower()
             if self.mode == 'ALIGNING':
                 if now - self.entered >= self.d.align_timeout_s * 1e9:
+                    diff = leader[:6] - measured[:6]
+                    logging.warning('Align timed out (tol=%.3f rad, max=%.3f rad, L-F=%s)',
+                                    self.d.align_tolerance_rad, float(np.max(np.abs(diff))),
+                                    np.round(diff, 3).tolist())
                     self.change('HOLD', now, 'align_timeout')
                     source = 'hold'
             elif self.mode == 'HOMING' and home_follower:
@@ -315,7 +319,10 @@ class DualControl:
         increment = speed / self.d.servo_hz
         self.leader_target = np.clip(self.leader_target + np.clip(desired - self.leader_target, -increment, increment),
                                      self.limits.lower, self.limits.upper)
-        backend.send_impedance(self.leader_target, self.d.shadow_kp, self.d.shadow_kd, None)
+        scale = self.d.align_kp_scale if self.mode == 'ALIGNING' else 1.
+        kp = [k * scale for k in self.d.shadow_kp]
+        kd = [k * scale for k in self.d.shadow_kd]
+        backend.send_impedance(self.leader_target, kp, kd, None)
 
 
 def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, events, errors):

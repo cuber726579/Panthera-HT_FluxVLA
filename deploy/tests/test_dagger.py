@@ -45,7 +45,8 @@ def control(cfg):
     'dagger.trigger_backend=evdev', 'dagger.leader_config=${SDK_ROOT}/panthera_python/robot_param/Follower.yaml',
     'dagger.armed_joint_threshold_rad=0', 'dagger.armed_gripper_threshold_rad=0',
     'dagger.armed_motion_time_s=-0.1', 'dagger.armed_kp_scale=1.5',
-    'dagger.armed_kp_scale=-0.1', 'dagger.armed_joint_threshold_rad=0.6'])
+    'dagger.armed_kp_scale=-0.1', 'dagger.armed_joint_threshold_rad=0.6',
+    'dagger.align_kp_scale=0', 'dagger.align_kp_scale=4'])
 def test_invalid_config(bad):
     with pytest.raises(ValueError):
         config(bad)
@@ -688,6 +689,9 @@ def test_aligning_keeps_leader_gripper_on_commanded_pose_and_human_uses_zero_kp(
     ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=-1.2)
     g_pos, _, g_tau, g_kp, g_kd = l_dev.gripper_control_MIT.call_args.args
     assert g_pos == pytest.approx(.05) and (g_tau, g_kp, g_kd) == (0., .2, .02)
+    _, _, _, a_kp, a_kd = l_dev.pos_vel_tqe_kp_kd.call_args.args
+    np.testing.assert_allclose(a_kp, [k * cfg.dagger.align_kp_scale for k in cfg.dagger.shadow_kp])
+    np.testing.assert_allclose(a_kd, [k * cfg.dagger.align_kp_scale for k in cfg.dagger.shadow_kd])
     ctrl.mode = 'HUMAN'
     ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=-1.2)
     _, _, g_tau, g_kp, g_kd = l_dev.gripper_control_MIT.call_args.args
@@ -884,6 +888,8 @@ def test_armed_waits_for_leader_motion_holds_impedance_and_supports_cancel():
     # Default DAgger YAML enables ARMED with steady anti-droop impedance parameters.
     dagger_yaml = DeployConfig.load(Path('deploy/configs/openpi_panthera_15000_dagger.yaml'),
                                     overrides=['robot.simulated=true', 'dagger.leader_simulated=true'])
+    assert dagger_yaml.dagger.align_tolerance_rad == pytest.approx(.12)
+    assert dagger_yaml.dagger.align_kp_scale == pytest.approx(1.5)
     assert dagger_yaml.dagger.wait_for_leader_motion is True
     assert dagger_yaml.dagger.armed_joint_threshold_rad == pytest.approx(.025)
     assert dagger_yaml.dagger.armed_gripper_threshold_rad == pytest.approx(.05)

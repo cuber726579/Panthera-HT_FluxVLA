@@ -46,6 +46,11 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
                 if control_mode == 'ARMED':
                     suffix = (' (策略已暂停，移动主臂开始 DAgger 录制，或再次触发恢复 POLICY)'
                               if client is not None else ' (就绪，移动主臂开始遥操录制)')
+                elif control_mode == 'HOLD' and reason == 'align_timeout':
+                    diff = np.round(status['leader_measured'][:6] - status['measured'][:6], 3).tolist()
+                    tol = config.dagger.align_tolerance_rad
+                    suffix = (f' (align_timeout: tol={tol:.3f} rad, L-F={diff}; '
+                              '从臂已锁定，请松手或轻扶主臂靠近从臂后再按切换键重新接管)')
                 label = f'{last_mode} -> {control_mode}{suffix}' if last_mode is not None else f'{control_mode}{suffix}'
                 print(f'[step {step}] Mode: {label}', flush=True)
                 last_mode = control_mode

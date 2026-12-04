@@ -32,7 +32,7 @@ class TracedBackend(SimulatedBackend):
 
     def send_mit(self, target7, vel7, params):
         self.q = target7.copy()
-        self.mit_commands.append((float(target7[0]), float(vel7[0]), list(params.follower_teleop_kp)))
+        self.mit_commands.append((float(target7[0]), float(vel7[0]), list(params.follower_teleop_kp), float(vel7[6])))
 
     def feedback(self, q):
         if self.path.with_suffix('.fault').exists():
@@ -107,9 +107,12 @@ def test_single_arm_mit_all_and_pos_vel_modes(tmp_path, monkeypatch):
     trace = json.loads(mit_path.read_text())
     assert trace['commands'] == []
     assert len(trace['mit_commands']) >= 6 * len(events)
-    assert all(kp == cfg.robot.mit_kp for _, _, kp in trace['mit_commands'])
+    assert all(kp == cfg.robot.mit_kp for _, _, kp, _ in trace['mit_commands'])
+    # Confirm mit_all supplies non-zero gripper velocity feedforward during gripper motion.
+    g_vels = [gv for _, _, _, gv in trace['mit_commands']]
+    assert any(gv > 1.0 for gv in g_vels) and any(gv < -1.0 for gv in g_vels)
     # Confirm sub-steps include strictly intermediate targets during motion (not 30Hz stair-steps).
-    qs = [q0 for q0, _, _ in trace['mit_commands']]
+    qs = [q0 for q0, _, _, _ in trace['mit_commands']]
     deltas = [qs[i] - qs[i - 1] for i in range(1, len(qs)) if qs[i] > qs[i - 1] + 1e-6]
     assert deltas and min(deltas) < 0.005
     np.testing.assert_allclose(trace['q'][:6], 0, atol=1e-9)

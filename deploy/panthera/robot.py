@@ -144,7 +144,10 @@ class FollowerDriver:
             delta = dagger.follower_teleop_gripper_torque / kp
             clamped = float(np.clip(grip_pos, self.q[6] - delta, self.q[6] + delta))
             if clamped != grip_pos:
-                grip_pos, grip_vel = clamped, 0.
+                # Match measured velocity when moving toward target so kd does not brake
+                # free motion; zero velocity when stalled on an object or reversing.
+                grip_vel = float(self.v[6]) if (clamped - self.q[6]) * self.v[6] > 0 else 0.
+                grip_pos = clamped
         if not self.robot.gripper_control_MIT(grip_pos, grip_vel, 0., kp, kd, send=False):
             raise RuntimeError('SDK rejected follower gripper MIT command')
         if not self.robot.pos_vel_tqe_kp_kd(
@@ -280,7 +283,8 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                                     acceleration=r.command_acceleration, lower=safety.lower, upper=safety.upper)
                             safety.validate(q, v, target, velocity, feedback)
                         if mit_all:
-                            mit_interp = (target.copy(), q.copy(), np.r_[v, 0.])
+                            grip_vel = float((q[6] - target[6]) * r.control_hz)
+                            mit_interp = (target.copy(), q.copy(), np.r_[v, grip_vel])
                             q_sub = mit_interp[0] + (mit_interp[1] - mit_interp[0]) / divisor
                             backend.send_mit(q_sub, mit_interp[2], mit_params)
                         else:

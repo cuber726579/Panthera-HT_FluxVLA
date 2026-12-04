@@ -392,7 +392,8 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                             follower.send_mit(ctrl.q, lv, d)
                             mit_interp = None
                         elif ctrl.mit_all:
-                            mit_interp = (ctrl.prev_q.copy(), ctrl.q.copy(), np.r_[ctrl.v, 0.])
+                            grip_vel = float((ctrl.q[6] - ctrl.prev_q[6]) * r.control_hz)
+                            mit_interp = (ctrl.prev_q.copy(), ctrl.q.copy(), np.r_[ctrl.v, grip_vel])
                             q_sub = mit_interp[0] + (mit_interp[1] - mit_interp[0]) / divisor
                             follower.send_mit(q_sub, mit_interp[2], d)
                         else:

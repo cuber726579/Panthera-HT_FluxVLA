@@ -557,12 +557,20 @@ def test_mit_teleop_drivers_align_with_sdk_5_teleop_control():
     vel7 = np.array([.5, -.5, .2, 1.2, -.3, 1.5, -.4])
     follower.send_mit(target_near, vel7, d)
     f_dev.gripper_control_MIT.assert_called_once_with(.15, -.4, 0., 4., .4, send=False)
-    # Large error (1.1 - 0.1 = 1.0 rad): clamps target to 0.1 + 0.125 = 0.225 (0.5 Nm) and zeroes vel
+    # Large error (1.1 - 0.1 = 1.0 rad): clamps target to 0.1 + 0.125 = 0.225 (0.5 Nm)
+    # and matches measured velocity (0.4) when moving toward target so kd does not brake free motion.
     f_dev.gripper_control_MIT.reset_mock()
     target7 = np.array([.2, .3, .4, -.1, .05, -.05, 1.1])
     follower.send_mit(target7, vel7, d)
     g_pos, g_vel, g_tau, g_kp, g_kd = f_dev.gripper_control_MIT.call_args.args
-    assert g_pos == pytest.approx(.225) and (g_vel, g_tau, g_kp, g_kd) == (0., 0., 4., .4)
+    assert g_pos == pytest.approx(.225) and g_vel == pytest.approx(.4) and (g_tau, g_kp, g_kd) == (0., 4., .4)
+    # When stalled on an object (v=0) or reversing (v<0 while opening), velocity feedforward is zeroed.
+    for v_meas in (0., -.4):
+        f_dev.gripper_control_MIT.reset_mock()
+        follower.v[6] = v_meas
+        follower.send_mit(target7, vel7, d)
+        g_pos, g_vel, g_tau, g_kp, g_kd = f_dev.gripper_control_MIT.call_args.args
+        assert g_pos == pytest.approx(.225) and (g_vel, g_tau, g_kp, g_kd) == (0., 0., 4., .4)
     assert f_dev.gripper_control_MIT.call_args.kwargs == {'send': False}
     pos, vel, tau, kp, kd = f_dev.pos_vel_tqe_kp_kd.call_args.args
     np.testing.assert_allclose(pos, target7[:6])

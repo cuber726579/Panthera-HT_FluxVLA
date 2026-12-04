@@ -6,7 +6,7 @@
 
 **FP8 Full 的 10 步模拟闭环异步 P95 从 Round 2 的 68.68 ms 降到 56.60 ms。** 两轮各有 32/32 个续接块使用同一前缀，Round 2 为 `prefix_len=5`，Round 3 为 `prefix_len=4`。当前 P95 距 30 Hz 下两个控制周期的 66.67 ms 门槛还有 **10.07 ms**。Round 2 闭环 `work_dirs/panthera_15000_round2_dry_run_summary.json` · Round 3 闭环 `work_dirs/panthera_15000_round3_dry_run_summary.json`
 
-**通用高精度部署推荐 `mxfp8`。** 10 步图重放 **40.43 ms**，prefix 直调 **41.95 ms（23.84 Hz）**，SHM IPC P95 **42.78 ms**，闭环异步 P95 **48.16 ms**，稳态 / 峰值显存 **3.92 / 4.34 GiB**。在主基准上，`native_seed` 的关节 Δ 余弦在 `prefix` 和 `none` 下分别为 **0.996276** 和 **0.997616**，均高于 Round 2 FP8 Full 对应的 0.996160 和 0.995528。
+**通用高精度部署推荐 `mxfp8`。** 10 步图重放 **40.43 ms**，prefix 直调 **41.95 ms（23.84 Hz）**，SHM IPC P95 **42.78 ms**，闭环异步 P95 **48.16 ms**，稳态 / 峰值显存 **3.92 / 4.34 GiB**。在主基准上，`native_seed` 的关节 Δ 余弦在 `prefix` 和 `none` 下分别为 **0.996276** 和 **0.997616**，均高于 Round 2 FP8 Full 对应的 0.996160 和 0.995528。在 RTX 5090 同权重 30 场景 RoboTwin 闭环评测中，`mxfp8` 取得 **21/30（70.0%）** 任务成功（OpenPI 基线 22/30，McNemar `p = 1.0000`）与 **13/30（43.3%）** 物理通过（与基线完全持平），闭环端到端 TCP RTT P50 从 299.37 ms 降至 **26.87 ms（11.14×）**。
 
 **速度和显存优先时选择 `nvfp4`。** 10 步图重放 **33.42 ms**，prefix 直调 **34.91 ms（28.64 Hz）**，SHM IPC P95 **35.78 ms**，闭环异步 P95 **40.86 ms**，稳态 / 峰值显存 **3.16 / 3.59 GiB**。6 步图重放 **27.06 ms**，直调 **28.31 ms（35.32 Hz）**，SHM IPC P95 **29.22 ms**，折算前缀为 3 步。该配置在模拟闭环中的异步 P95 为 **33.94 ms**，32/32 个续接块实际使用 4 步前缀。
 
@@ -179,12 +179,29 @@ Eager 使用 `PI05FlowMatching` 和 `tcp://127.0.0.1:5555`。加速预设使用 
 
 | 验收项 | 实测结果 | 本地记录 |
 | --- | --- | --- |
-| Gate 1 · 部署 CPU 回归 | 127 项通过，另有 5 个子测试通过。控制端通过零 Torch 导入检查。 | `work_dirs/round3_logs/stage5_result.md` |
+| Gate 1 · 部署 CPU 回归 | Round 3 为 127 项通过；配置收口后（`d5a0051`）为 124 项通过、5 个子测试通过，`panthera.sh check` 覆盖全部 6 种后端，控制端通过零 Torch 导入检查。 | `work_dirs/round3_logs/stage5_result.md` |
 | Gate 2 · 部署、内核与 checkpoint 联合回归 | 253 项通过，另有 5 个子测试通过。LingBot 15k 因缺少本地 checkpoint 跳过 1 项。 | `work_dirs/round3_logs/stage5_result.md` |
 | Gate 3 · 七后端基准 | 相同 15k 权重和输入，分别测图重放、prefix 直调、三种传输和动作一致性。44-token 增量瀑布共 19 行。 | `work_dirs/panthera_15000_pi05_round3_bench.json` |
 | Gate 4 · 模拟闭环 | 10 次各 300 步，接受 323/323 块，丢弃 0 块。汇总逐次记录预设 SHA-256、命令和延迟分布。 | `work_dirs/panthera_15000_round3_dry_run_summary.json` |
+| RoboTwin 30 场景闭环（RTX 5090） | 同权重 `mxfp8`（10 步）完成 30 场：`21/30 (70.0%)` 任务成功、`13/30 (43.3%)` 物理通过（与 OpenPI 15000 配对 McNemar 均 `p = 1.0000`），闭环 TCP RTT P50 `26.87 ms`（`11.14×`）。 | `Panthera-HT_RoboTwin/work/fluxvla_rollout/20261204_pi05_15000_mxfp8_aligned_benchmark30/summary.json` |
 
 CPU 回归与 Gate 3 的复测命令见[部署与 rollout 指南](./panthera_pi05_rollout_guide.md)。Gate 2 的 checkpoint 判定见[联合回归用例](../test/test_runners/test_panthera_serving.py#L896)。
+
+### 5.1 RoboTwin 30 场景同权重闭环评测（RTX 5090，`mxfp8` vs OpenPI 15000）
+
+在单卡 RTX 5090（32 GB，`sm_120`）上，使用同一份 15000 步 LoRA 源权重（`pillbottle_lora_6gpu_bs24_20261028_210555/15000`）原地合并转换为 FluxVLA 格式（812 张量内容指纹 `88fbef32aa4679eb91691739a5005c44bfa6ad94dab05981a2192a7851281af5`，与本机 `openpi_panthera_15000/model.safetensors` 逐位一致），在 `move_pillbottle_pad_panthera_single_dr_eval` 固定 30 场景清单上按 `seed=0`、`inference_seed=0`、`action_steps=10`、10 步去噪、RTC 关闭运行配对评测，并与历史 OpenPI 15000 基准逐场对照。
+
+| 指标（30 固定场景，10 步去噪） | OpenPI 15000（原始 LoRA 基线） | FluxVLA `mxfp8` | 配对差异与统计检验 |
+| --- | ---: | ---: | --- |
+| 任务成功率（Task Success） | `22/30 (73.3%)` | **`21/30 (70.0%)`**（Wilson 95%：`52.1%–83.3%`） | `-3.3 pp`（18 同过 / 4 仅 OpenPI / 3 仅 MXFP8 / 5 同败，McNemar `p = 1.0000`） |
+| ≤ 400 步严格口径任务成功率 | `22/30 (73.3%)`（均步 195.0 / 最大 248） | **`21/30 (70.0%)`**（均步 **193.7** / 最大 **276**，`>400` 为 0） | 与历史 `step_limit=400` 严格口径等价 |
+| 物理校验通过率（Physical） | `13/30 (43.3%)` | **`13/30 (43.3%)`**（Wilson 95%：`27.4%–60.8%`） | **`0.0 pp`**（7 同过 / 6 仅 OpenPI / 6 仅 MXFP8 / 11 同败，McNemar `p = 1.0000`） |
+| 闭环端到端 TCP RTT（P50 / Mean） | `299.37 / 289.73 ms`（757 次稳态） | **`26.87 / 31.49 ms`**（1,137 次稳态） | **P50 提速 `11.14×`（37.2 Hz）** / 均值提速 `9.20×` |
+| 单卡空闲热态 TCP RTT（P50 / P95） | — | **`24.71 / 25.77 ms`（40.3 Hz）** | 闭环 P95 为 `55.31 ms`（与 SAPIEN 32-spp 光追共享同卡渲染） |
+
+- **3 样本离线数值对照（对比 OpenPI 15000 参考输出 `sample_{0,1,2}`）**：`mxfp8` 平均 MAE 为 **`0.002617`**，最大绝对误差 **`0.014154`**，3 样本关节 Δ 余弦分别为 **`0.999966` / `0.999731` / `0.999714`**。
+- **分瓶子型号对照（任务成功 / 物理通过）**：型号 1（6 场）OpenPI `2/1` vs MXFP8 `3/2`；型号 2（4 场）`3/3` vs `3/1`；型号 3（8 场）`7/3` vs `6/3`；型号 4（6 场）`4/0` vs `3/1`；型号 5（6 场）`6/6` vs `6/6`。
+- **失败检查项统计（同一回合可多项失败）**：`collision_safe`（OpenPI 7 vs MXFP8 8）、`release_success`（5 vs 7）、`lift_success`（1 vs 3）、`object_follow_success`（1 vs 0）、`task_success`（8 vs 9）。
 
 ## 附录 A · 历史提交溯源
 

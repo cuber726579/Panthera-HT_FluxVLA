@@ -11,7 +11,7 @@
 | [openpi_panthera_15000_async.yaml](../deploy/configs/openpi_panthera_15000_async.yaml) | [pi05_paligemma_panthera_inference.py](../configs/pi05/pi05_paligemma_panthera_inference.py) | Eager | TCP | 15 | 0.25 / 10 |
 | [openpi_panthera_15000_async_kernel.yaml](../deploy/configs/openpi_panthera_15000_async_kernel.yaml) | [pi05_paligemma_panthera_rtc_kernel_inference.py](../configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py) | `mxfp8`（支持 `cublas` / `triton_legacy` / `fp8` / `fp8_prefill` / `nvfp4`） | SHM IPC | 15 | 0.060 / 4 |
 
-- **MXFP8**（`openpi_panthera_15000_async_kernel.yaml` 默认后端）适合优先考虑动作一致性的部署。RTX 5060 Ti 上，10 步 prefix 直调均值为 41.95 ms，模拟闭环异步 P95 为 48.16 ms。
+- **MXFP8**（`openpi_panthera_15000_async_kernel.yaml` 默认后端）适合优先考虑动作一致性的部署。RTX 5060 Ti 上，10 步 prefix 直调均值为 41.95 ms，模拟闭环异步 P95 为 48.16 ms；在 RTX 5090 同权重 30 场景 RoboTwin 闭环评测中，任务成功率 21/30（70.0%）vs OpenPI 22/30（73.3%）、物理通过率 13/30（43.3%）持平（McNemar `p = 1.0000`），闭环 TCP RTT P50 从 299.37 ms 降至 26.87 ms（11.14×）。
 - **NVFP4**（`--set policy.kernel_backend=nvfp4`）的对应值为 34.91 ms 和 40.86 ms。它的 FFN 旋转参数按 `seed=7` 校准，独立 `seed=19` 的最低关节 Δ 余弦为 0.558927，同一对照下 MXFP8 为 0.971941。实机任务成功率仍待验证。[各轮基准、七项瀑布与验收结果](./panthera_pi05_inference_status.md)
 - Eager 默认使用本地 TCP，加速预设默认使用本机 `ipc:///tmp/panthera_pi05.sock` 和共享内存。切换其他加速后端时均基于 `openpi_panthera_15000_async_kernel.yaml` 添加 `--set policy.kernel_backend=<backend>`（如 `cublas`、`triton_legacy`、`fp8`、`fp8_prefill`、`nvfp4`；`fp8_prefill` 只量化视觉与语言预填充，动作解码器保留 BF16）。[服务参数映射](../deploy/panthera/serve.py)
 

@@ -88,6 +88,11 @@ dagger:
   shadow_velocity: 1.0
   align_velocity: 1.0
   align_tolerance_rad: 0.08
+  wait_for_leader_motion: true
+  armed_joint_threshold_rad: 0.025
+  armed_gripper_threshold_rad: 0.05
+  armed_motion_time_s: 0.02
+  armed_kp_scale: 0.5
   teleop_velocity: 1.0
   teleop_acceleration: 2.0
   divergence_limit_rad: 1.0

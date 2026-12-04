@@ -1148,7 +1148,7 @@ bash deploy/scripts/panthera.sh teleop --config "$profile" "${sim[@]}"
 bash deploy/scripts/panthera.sh dagger --config "$profile" "${sim[@]}"
 ```
 
-默认按空格接管，再按空格交还策略。接管时从臂制动并保持，主臂移动到从臂的实测位姿；进入人工段后可移动主臂。主从关节偏差持续超限或对齐超时会进入 HOLD，可再次请求对齐。策略或人工控制时，从臂六个关节的跟踪误差超限会触发 FAULT，双臂立即停机。夹爪接触物体产生的位置差不影响对齐和跟踪判定。脚踏板使用 `dagger.trigger_backend=evdev`，指定 `trigger_device`、`trigger_key`，可选 `trigger_mode=hold`（按下接管，松开交还）。终端键盘只支持切换。可用 `dagger.auto_takeover=true` 启用握住检测。
+默认按空格暂停策略并对齐进入 `ARMED` 过渡态（主臂以轻刚度阻抗保持防下垂，且不计入人工录制），待主臂关节或夹爪开始移动后才切入 `HUMAN` 开始录制（`teleop` 回合开局同样先进入 `ARMED`）；`ARMED` 或 `HUMAN` 状态下再按空格交还策略。接管时从臂制动并保持，主臂移动到从臂的实测位姿。主从关节偏差持续超限或对齐超时会进入 HOLD，可再次请求对齐。策略或人工控制时，从臂六个关节的跟踪误差超限会触发 FAULT，双臂立即停机。夹爪接触物体产生的位置差不影响对齐和跟踪判定。脚踏板使用 `dagger.trigger_backend=evdev`，指定 `trigger_device`、`trigger_key`，可选 `trigger_mode=hold`（按下接管，松开交还）。终端键盘只支持切换。可用 `dagger.auto_takeover=true` 启用握住检测。
 
 回合中按 `s/f/d/q` 可成功保存、失败保存、丢弃或退出；到达步数上限或 Ctrl+C 后也可在打标提示输入 `s 4` 等 1–5 分评级。退出时未打标的回合保存为 `success=null`。数据目录包含双路视频、帧时间戳、逐拍命令和 `episode_meta.json`。人工段的 `action_sdk` 为同拍主臂读数，策略段为投影前目标；两者都保留夹爪原始弧度。实际下发命令在 `applied_sdk`。
 

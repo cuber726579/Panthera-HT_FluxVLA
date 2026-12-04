@@ -78,8 +78,12 @@ stateDiagram-v2
     [*] --> HUMAN_ENTRY : teleop 回合开始
     HUMAN_ENTRY --> ALIGNING
     POLICY --> ALIGNING : 接管请求（踏板 / 热键 / 握住检测）
-    ALIGNING --> HUMAN : 从臂停稳且六个关节均在对齐容差内
+    ALIGNING --> ARMED : 从臂停稳且六个关节均在对齐容差内（wait_for_leader_motion=true）
+    ALIGNING --> HUMAN : 自动接管或 wait_for_leader_motion=false
     ALIGNING --> HOLD : 对齐超时
+    ARMED --> HUMAN : 主臂关节/夹爪位移超阈值持续 armed_motion_time_s
+    ARMED --> HANDING_BACK : 取消接管 / 交还请求（仅 dagger）
+    ARMED --> HOLD : 回合结束 / Ctrl+C
     HUMAN --> HANDING_BACK : 交还请求（仅 dagger）
     HUMAN --> HOLD : 主从关节偏差持续超限
     HUMAN --> FAULT : 从臂关节跟踪误差超过 teleop_tracking_error
@@ -96,7 +100,8 @@ stateDiagram-v2
 | 状态 | 从臂 | 主臂 | 策略与记录 |
 | :--- | :--- | :--- | :--- |
 | `POLICY` | 执行 `TrajectoryBuffer`（`async + RTC`） | **软阻抗影子跟随**：MIT `pos_vel_tqe_kp_kd(target, 0, tau_gra + tau_fric, shadow_kp, shadow_kd)`，目标为从臂已下发目标（截至主臂限位），按 `shadow_velocity` 限速；刚度低，人手可轻松推动 | 正常推理；`action_source=policy` |
-| `ALIGNING` | 清空 `TrajectoryBuffer` 并制动到零速保持 | 以阻抗控制按 `align_velocity` 移动到从臂当前位姿；到位后切零刚度 | 取消在途推理；`action_source=aligning`（导出默认排除） |
+| `ALIGNING` | 清空 `TrajectoryBuffer` 并制动到零速保持 | 以阻抗控制按 `align_velocity` 移动到从臂当前位姿 | 取消在途推理；`action_source=aligning`（导出默认排除） |
+| `ARMED` | 保持零速不动 | 以轻刚度阻抗（`armed_kp_scale × shadow_kp/kd` + 重力/摩擦补偿）锁在对齐锚点，脱手防下垂；在 180 Hz 伺服环检测到关节/夹爪位移超阈值并持续 `armed_motion_time_s` 后当拍切入 `HUMAN` 并释放阻抗 | 暂停推理；`action_source=armed`, `is_intervention=false`（导出自动排除）；`dagger` 下再次触发可直接交还 `POLICY` |
 | `HUMAN` | 目标 = 主臂实测（截至限位交集）→ **人工投影**（只截断，`teleop_velocity / teleop_acceleration`）→ 下发 | 零刚度重力 + 摩擦补偿（`kp=kd=0`）+ 夹爪 MIT 弹簧（复用 `5_teleop_control.py` 参数） | 暂停推理；`action_source=human`, `is_intervention=true` |
 | `HANDING_BACK` | 制动到零速保持 | 软阻抗保持在从臂位姿 | 停稳后用最新观测提交 `prefix_len=0` 推理；新块安装后回 `POLICY`；`action_source=braking`（导出默认排除） |
 | `HOLD` | 保持当前目标 | 软阻抗保持在从臂位姿 | 显示原因（偏差超限 / 对齐超时 / 回合结束）；`action_source=hold` |
@@ -136,6 +141,9 @@ stateDiagram-v2
 | `align_velocity` | `0.5` | 主臂对齐速度 |
 | `align_tolerance_rad` | `0.05` | |
 | `align_timeout_s` | `5.0` | |
+| `wait_for_leader_motion` | `true` | 对齐完成后先进入 `ARMED` 等待主臂移动再开始 `HUMAN` 录制（`dagger` 与 `teleop` 均生效） |
+| `armed_joint_threshold_rad` / `armed_gripper_threshold_rad` | `0.025` / `0.05` | `ARMED -> HUMAN` 关节/夹爪位移触发阈值（rad，180 Hz 伺服环检测） |
+| `armed_motion_time_s` / `armed_kp_scale` | `0.02` / `0.5` | 180 Hz 位移去抖时长（s）与 `ARMED` 阶段主臂阻抗缩放系数（防下垂） |
 | `teleop_velocity` / `teleop_acceleration` | `0.8` / `2.0` | 不得超过 SDK `velocity_limits` / `acceleration_limits` |
 | `teleop_tracking_error` | `0.5` | |
 | `divergence_limit_rad` / `divergence_time_s` | `0.3` / `0.5` | |
@@ -175,7 +183,7 @@ stateDiagram-v2
 * 未启用 `dagger` 时代码路径与现状一致（现有 60 项测试必须全部通过）。
 
 ### 4.6 `deploy/panthera/runner.py` 与 `recorder.py`
-* 新增 `teleop`、`dagger` 模式。`dagger`：`ALIGNING/HUMAN/HOLD` 时 `cancel_pending()` 且不发起推理；`HANDING_BACK` 停稳后提交 `prefix_len=0`、`rtc=None` 推理。
+* 新增 `teleop`、`dagger` 模式。`dagger`：`ALIGNING/ARMED/HUMAN/HOLD` 时 `cancel_pending()` 且不发起推理；`HANDING_BACK` 停稳后提交 `prefix_len=0`、`rtc=None` 推理。
 * 回合结束键：`s` 成功（可选 1–5 分）/ `f` 失败 / `d` 丢弃 / `q` 退出；打标期间暂停键盘触发器。
 * 每个 30 Hz 拍的 `command` 事件（`rollout.jsonl`）：
 
@@ -203,7 +211,7 @@ stateDiagram-v2
 * 时间对齐：每拍取 `host_monotonic_ns <= 拍时刻` 且时延 `<= max_frame_age_s`（默认 0.05）的最近相机帧；超限帧剔除并计数。
 * 导出模式：
   * `hg-dagger-sft`：`human` 段按 `segment_id` 切为独立子 episode（`>= min_segment_steps`，默认 15）；可选包含 `success=true` 的纯自主回合；**不跨断层拼接**。
-  * `arm-awbc`：完整连续回合（排除 `aligning/braking/hold` 帧但保留原始 `frame_index`），供 `scripts/compute_arm_awbc_progress.py` 使用。
+  * `arm-awbc`：完整连续回合（排除 `aligning/armed/braking/hold` 帧但保留原始 `frame_index`），供 `scripts/compute_arm_awbc_progress.py` 使用。
 * `teleop` 回合导出后，应与原 LeRobot 示教数据字段语义一致（第 6 阶段验收）。
 
 ### 4.8 新增 `deploy/tools/bench_dual_arm.py`（硬件摸底，人工执行）

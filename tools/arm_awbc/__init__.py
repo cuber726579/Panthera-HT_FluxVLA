@@ -16,9 +16,6 @@
 Official implementation of https://arxiv.org/abs/2604.03037
 """
 
-from fluxvla.weighters import (ArmAWBCWeighter, ArmAWBCWeights,
-                               ArmRABCWeighter, ArmRABCWeights,
-                               resolve_arm_progress_path)
 from .progress_reconstruction import (build_cumulative_progress,
                                       extract_last_interval_delta,
                                       run_strided_episode_inference)
@@ -33,3 +30,12 @@ __all__ = [
     'resolve_arm_progress_path',
     'run_strided_episode_inference',
 ]
+
+
+def __getattr__(name):
+    # Progress reconstruction also runs on CPU hosts without the training stack.
+    if name in ('ArmAWBCWeighter', 'ArmAWBCWeights', 'ArmRABCWeighter', 'ArmRABCWeights',
+                'resolve_arm_progress_path'):
+        from fluxvla import weighters
+        return getattr(weighters, name)
+    raise AttributeError(name)

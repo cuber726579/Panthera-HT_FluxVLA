@@ -122,7 +122,8 @@ class Timeline(unittest.TestCase):
         for _ in range(20):
             self.tick()
         self.assertTrue(self.install(res))
-        for (_, q1, v1), (_, q2, v2) in zip(expected[20:], self.buffer.points):
+        for (_, q1, v1, raw1), (_, q2, v2, raw2) in zip(expected[20:], self.buffer.points):
+            np.testing.assert_array_equal(raw1, raw2)
             np.testing.assert_array_equal(q1, q2)
             np.testing.assert_array_equal(v1, v2)
         self.assertFalse(self.install(res))
@@ -159,15 +160,15 @@ class Timeline(unittest.TestCase):
         res = self.buffer.reserve(self.now, 28/30)
         self.assertEqual(res.prefix_len, 20)
         self.assertEqual(res.boundary_ns, points[-1][0] + self.buffer.period_ns)
-        np.testing.assert_array_equal(res.rtc_actions, [self.mapping.to_policy(q) for _, q, _ in points])
-        for _, q, v in points[:17]:
+        np.testing.assert_array_equal(res.rtc_actions, [self.mapping.to_policy(q) for _, q, _, _ in points])
+        for _, q, v, _ in points[:17]:
             self.tick()
             np.testing.assert_array_equal(self.q, q)
             np.testing.assert_array_equal(self.v, v)
         # Install before the shortened deadline, leaving three committed points.
         self.actions[:] = .1
         self.assertTrue(self.install(res))
-        for _, q, v in points[17:]:
+        for _, q, v, _ in points[17:]:
             self.tick()
             np.testing.assert_array_equal(self.q, q)
             np.testing.assert_array_equal(self.v, v)
@@ -182,7 +183,7 @@ class Timeline(unittest.TestCase):
             self.tick()
         points = list(self.buffer.points)
         res = self.buffer.reserve(self.now, 28/30)
-        for _, q, v in points:
+        for _, q, v, _ in points:
             self.tick()
             np.testing.assert_array_equal(self.q, q)
             np.testing.assert_array_equal(self.v, v)

@@ -23,18 +23,57 @@ def _rtc_request(trajectory, actions, prefix):
         max_guidance_weight=trajectory.rtc_guidance_weight))
 
 
-def run_episode(config, robot, cameras, client, recorder, budget):
+def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
     trajectory, session = config.trajectory, config.session
     mapping = JointMapping(config.robot)
     asynchronous = trajectory.inference_mode == 'async'
     pending = None
     chunk = due = 0
     last_recovery_ns = -1
+    hold_reason = None
+    last_mode = None
     while True:
         for event in robot.drain_events():
             recorder.event(**event)
         status = robot.snapshot()
         cursor, remaining = int(status['cursor']), int(status['remaining'])
+        if trigger is not None:
+            control_mode = str(status['control_mode'])
+            reason = str(status['hold_reason'])
+            step = int(status['step'])
+            if control_mode and control_mode != last_mode:
+                suffix = f' ({reason})' if control_mode == 'HOLD' and reason else ''
+                if control_mode == 'ARMED':
+                    suffix = (' (策略已暂停，移动主臂开始 DAgger 录制，或再次触发恢复 POLICY)'
+                              if client is not None else ' (就绪，移动主臂开始遥操录制)')
+                elif control_mode == 'HOLD' and reason == 'align_timeout':
+                    diff = np.round(status['leader_measured'][:6] - status['measured'][:6], 3).tolist()
+                    tol = config.dagger.align_tolerance_rad
+                    suffix = (f' (align_timeout: tol={tol:.3f} rad, L-F={diff}; '
+                              '从臂已锁定，请松手或轻扶主臂靠近从臂后再按切换键重新接管)')
+                label = f'{last_mode} -> {control_mode}{suffix}' if last_mode is not None else f'{control_mode}{suffix}'
+                print(f'[step {step}] Mode: {label}', flush=True)
+                last_mode = control_mode
+            if reason and reason != hold_reason and reason != 'max_steps':
+                logging.warning('Follower holding (%s)', reason)
+            hold_reason = reason
+            event = trigger.poll(step, control_mode)
+            if event in ('quit', 'discard', 'end_success', 'end_fail'):
+                print(f'[step {step}] Triggered: {event}', flush=True)
+                return event
+            if event in ('takeover', 'handback'):
+                robot.set_mode(event)
+            if int(status['step']) >= session.max_steps:
+                return
+            cameras.health()
+            if (client is None or event in ('takeover', 'handback')
+                    or control_mode not in ('POLICY', 'HANDING_BACK')
+                    or control_mode == 'HANDING_BACK' and np.any(status['velocity'])):
+                if pending is not None:
+                    client.cancel_pending()
+                    pending = None
+                time.sleep(.003)
+                continue
         if cursor >= session.max_steps:
             return
         cameras.health()
@@ -43,6 +82,8 @@ def run_episode(config, robot, cameras, client, recorder, budget):
             try:
                 reply = client.poll()
             except TimeoutError:
+                if trigger is not None:
+                    robot.set_mode('policy_timeout')
                 recorder.event(event='prediction', chunk=chunk, request_id=request_id,
                                accepted=False, discard_reason='policy_timeout')
                 budget.observe(time.monotonic() - start)
@@ -89,8 +130,13 @@ def run_episode(config, robot, cameras, client, recorder, budget):
                 start = time.monotonic()
                 obs, frames = cameras.read_latest()
                 steps = budget.steps() if asynchronous and remaining else 0
-                reservation, target, measured = robot.reserve(steps / config.robot.control_hz)
-                source = target if session.state_source == 'previous-target' else measured
+                reserved = robot.reserve(steps / config.robot.control_hz)
+                if reserved is None:  # Mode changed between snapshot and reservation.
+                    continue
+                reservation, target, measured = reserved
+                source = target.copy() if session.state_source == 'previous-target' else measured.copy()
+                if trigger is not None and control_mode == 'HANDING_BACK':
+                    source[:6] = measured[:6]
                 obs.update(qpos=mapping.to_policy(source).astype(np.float32),
                            task_description=session.instruction)
                 prefix = reservation.prefix_len
@@ -124,7 +170,115 @@ def _closing(resource):
         resource.close()
 
 
-def run(mode, config, *, interactive=None):
+def _label(event, interactive):
+    keys = {'s': 'end_success', 'f': 'end_fail', 'd': 'discard', 'q': 'quit'}
+    if event or not interactive:
+        return event, None
+    while True:
+        try:
+            answer = input('Label [s or s 1–5 / f / d / q]: ').strip().lower().split()
+        except (KeyboardInterrupt, EOFError):
+            return 'quit', None
+        if len(answer) == 1 and answer[0] in keys:
+            return keys[answer[0]], None
+        if len(answer) == 2 and answer[0] == 's' and answer[1] in ('1', '2', '3', '4', '5'):
+            return 'end_success', int(answer[1])
+
+
+def _print_controls(mode, config, directory):
+    d = config.dagger
+    key = 'Space' if d.trigger_key == 'space' else d.trigger_key
+    print(f'\n[{mode}] Episode started -> {directory}', flush=True)
+    if d.trigger_backend == 'keyboard':
+        if d.wait_for_leader_motion:
+            toggle = ('暂停 POLICY 进入 ARMED（移动主臂开始 HUMAN 录制），ARMED/HUMAN 时再按交还 POLICY，HOLD 时按重新接管'
+                      if mode == 'dagger' else '在 HOLD 状态下重新对齐进入 ARMED（移动主臂恢复 HUMAN 遥操）')
+        else:
+            toggle = ('在 POLICY <-> HUMAN 之间切换（HOLD 时按也可重新发起接管）'
+                      if mode == 'dagger' else '在 HOLD 状态下重新对齐并恢复 HUMAN 遥操')
+        print('快捷键（终端前台直接按，无需回车）:', flush=True)
+        print(f'  {key:<7} {toggle}', flush=True)
+        print('  s       标记本回合成功（end_success）并结束回零', flush=True)
+        print('  f       标记本回合失败（end_fail）并结束回零', flush=True)
+        print('  d       丢弃本回合（删除该回合目录）', flush=True)
+        print('  q       结束并退出采集', flush=True)
+        print('  Ctrl+C  中断当前回合，回零后进入终端交互打标（可输入 s 1–5 带质量评分）', flush=True)
+    elif d.trigger_backend == 'evdev':
+        action = '踩住接管 / 松开交还' if d.trigger_mode == 'hold' else '踩踏切换接管 / 交还'
+        print(f'脚踏触发器 ({d.trigger_device}, {key}): {action}', flush=True)
+        print('  Ctrl+C  中断当前回合，回零后进入终端交互打标（s [1–5] / f / d / q）', flush=True)
+    else:
+        print('  Ctrl+C  中断当前回合，回零后进入终端交互打标（s [1–5] / f / d / q）', flush=True)
+    if mode == 'dagger' and d.auto_takeover and d.shadow_track:
+        print(f'  [自动接管已开启] 握住主臂偏离 > {d.grab_threshold_rad} rad 持续 {d.grab_time_s}s 自动接管',
+              flush=True)
+
+
+def _episode_directory(log_root, mode):
+    root = Path(log_root)
+    base = f"{mode}_{time.strftime('%y%m%d-%H%M%S')}"
+    candidate = root / base
+    suffix = 1
+    while candidate.exists():
+        candidate = root / f'{base}_{suffix}'
+        suffix += 1
+    return candidate
+
+
+def _collect(mode, config, robot, cameras, client, budget, trigger, interactive):
+    from .recorder import Recorder
+    from .robot import protected_cleanup
+
+    while True:
+        if mode == 'dagger' and config.robot.open_gripper_on_start:
+            robot.open_gripper()
+        directory = _episode_directory(config.recorder.log_root, mode)
+        with _closing(Recorder(directory, config.recorder, config.cameras, asdict(config))) as recorder:
+            cameras.on_frame = recorder.on_frame
+            try:
+                robot.begin_episode(mode)
+                _print_controls(mode, config, directory)
+                try:
+                    event = run_episode(config, robot, cameras, client, recorder, budget, trigger)
+                except KeyboardInterrupt:
+                    event = None
+                with protected_cleanup():
+                    count = robot.hold()
+                    if client:
+                        client.cancel_pending()
+                    deadline = time.monotonic() + 2
+                    while recorder.total_steps < count:
+                        for row in robot.drain_events():
+                            recorder.event(**row)
+                        if time.monotonic() > deadline:
+                            raise RuntimeError('Missing end of episode telemetry')
+                        time.sleep(.001)
+                    cameras.on_frame = None
+                    if config.robot.return_to_zero_on_exit:
+                        robot.home()
+            except BaseException:
+                _close_after_error(robot)
+                raise
+            finally:
+                cameras.on_frame = None
+            with trigger.paused():
+                event, score = _label(event, interactive)
+                if event == 'discard':
+                    recorder.discard()
+                else:
+                    success = {'end_success': True, 'end_fail': False}.get(event)
+                    recorder.finish(mode, config, success, score)
+                if not interactive or event == 'quit':
+                    break
+                try:
+                    if input('Reset scene. Enter to begin, q to quit: ').strip().lower() == 'q':
+                        break
+                except (KeyboardInterrupt, EOFError):
+                    break
+    robot.close(return_to_zero=False)
+
+
+def run(mode, config, *, interactive=None, dry_run=False, trigger=None):
     if mode == 'check':
         print(f'Configuration OK: {config.robot.robot_config} | {config.policy.model} | {config.policy.endpoint}')
         return
@@ -135,23 +289,37 @@ def run(mode, config, *, interactive=None):
     c, t = config.cameras, config.trajectory
     if mode == 'rollout' and (config.robot.simulated or c.simulated):
         raise ValueError('Select dry-run for simulated devices')
-    interactive = mode == 'rollout' and sys.stdin.isatty() if interactive is None else interactive
+    dual = mode in ('dagger', 'teleop')
+    if dual != config.dagger.enabled:
+        raise ValueError('teleop/dagger require dagger.enabled=true; rollout/dry-run require false')
+    interactive = (dual or mode == 'rollout') and sys.stdin.isatty() if interactive is None else interactive
     with ExitStack() as stack:
-        client = stack.enter_context(_closing(PolicyClient(config.policy)))
-        dummy = {key: np.zeros((c.camera_height, c.camera_width, 3), np.uint8) for key in CAMERA_KEYS}
-        dummy.update(qpos=np.zeros(7, np.float32), task_description=config.session.instruction)
         budget = DelayBudget(config.robot.control_hz, t.rtc_initial_delay_s, t.rtc_margin_steps,
                              t.rtc_delay_steps, horizon=t.horizon)
-        rtc = _rtc_request(t, np.tile(dummy['qpos'], (t.horizon, 1)), budget.steps())
-        samples = client.warmup(dummy, config.policy.warmup_runs, rtc=rtc)
-        if client.action_horizon != t.horizon:
-            raise ValueError(f'Configured action horizon {t.horizon}, policy returned {client.action_horizon}')
-        for sample in samples:
-            budget.observe(sample)
+        client = None
+        if mode != 'teleop':
+            client = stack.enter_context(_closing(PolicyClient(config.policy)))
+            dummy = {key: np.zeros((c.camera_height, c.camera_width, 3), np.uint8) for key in CAMERA_KEYS}
+            dummy.update(qpos=np.zeros(7, np.float32), task_description=config.session.instruction)
+            rtc = _rtc_request(t, np.tile(dummy['qpos'], (t.horizon, 1)), budget.steps())
+            samples = client.warmup(dummy, config.policy.warmup_runs, rtc=rtc)
+            if client.action_horizon != t.horizon:
+                raise ValueError(f'Configured action horizon {t.horizon}, policy returned {client.action_horizon}')
+            for sample in samples:
+                budget.observe(sample)
         cameras = stack.enter_context(_closing(Cameras(c)))
-        robot = stack.enter_context(_closing(RobotProcess(config, dry_run=mode == 'dry-run')))
+        if dual:
+            from .trigger import make_trigger
+            trigger = trigger or make_trigger(config.dagger)
+            trigger.start()
+            stack.callback(trigger.close)
+        robot = stack.enter_context(_closing(RobotProcess(config, dry_run=dry_run or mode == 'dry-run')))
+        if dual:
+            return _collect(mode, config, robot, cameras, client, budget, trigger, interactive)
         while True:
-            directory = Path(config.recorder.log_root) / f'{time.time_ns()}_{mode}'
+            if config.robot.open_gripper_on_start:
+                robot.open_gripper()
+            directory = _episode_directory(config.recorder.log_root, mode)
             recorder = Recorder(directory, config.recorder, c, asdict(config))
             with _closing(recorder):
                 cameras.on_frame = recorder.on_frame
@@ -161,6 +329,7 @@ def run(mode, config, *, interactive=None):
                     except KeyboardInterrupt:
                         print('Episode interrupted.')
                     with protected_cleanup():
+                        cameras.on_frame = None
                         if interactive:
                             client.cancel_pending()
                             if config.robot.return_to_zero_on_exit:
@@ -194,11 +363,16 @@ def run(mode, config, *, interactive=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['check', 'dry-run', 'rollout'], nargs='?', default='check')
-    parser.add_argument('--config', default=DEFAULT_CONFIG, type=Path)
+    parser.add_argument('mode', choices=['check', 'dry-run', 'rollout', 'dagger', 'teleop'], nargs='?', default='check')
+    parser.add_argument('--config', type=Path)
+    parser.add_argument('--dry-run', action='store_true', help='Read-only follower in teleop/dagger')
     parser.add_argument('--set', dest='overrides', action='append', default=[], metavar='SECTION.KEY=VALUE')
     args = parser.parse_args()
-    run(args.mode, DeployConfig.load(args.config, args.overrides))
+    dual = args.mode in ('dagger', 'teleop')
+    if args.dry_run and not dual:
+        parser.error('--dry-run applies to teleop/dagger')
+    path = args.config or (DEFAULT_CONFIG.with_name('openpi_panthera_15000_dagger.yaml') if dual else DEFAULT_CONFIG)
+    run(args.mode, DeployConfig.load(path, args.overrides), dry_run=args.dry_run)
 
 
 if __name__ == '__main__':

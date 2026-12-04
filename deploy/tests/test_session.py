@@ -1,4 +1,5 @@
 """Drive two complete episodes through the real client, cameras and spawned servo."""
+from contextlib import ExitStack
 from dataclasses import replace
 import io
 import json
@@ -11,6 +12,7 @@ import numpy as np
 import pytest
 import zmq
 
+from deploy.tests.loopback import inproc_transport, server_endpoint, tcp_available
 from deploy.panthera.config import DeployConfig
 from deploy.panthera.policy_client import PolicyClient, local_endpoint
 from deploy.panthera.runner import run
@@ -21,10 +23,11 @@ class Loopback:
     def __init__(self, config, reported_checkpoint=None, on_predict=None):
         self.config = config
         self.checkpoint = reported_checkpoint or config.policy.checkpoint
+        tcp = tcp_available()
+        self.transport = ExitStack() if tcp else inproc_transport()
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REP)
-        port = self.socket.bind_to_random_port('tcp://127.0.0.1')
-        config.policy.endpoint = f'tcp://127.0.0.1:{port}'
+        config.policy.endpoint = server_endpoint(self.socket, tcp)
         self.stop = threading.Event()
         self.requests = []
         self.on_predict = on_predict
@@ -63,6 +66,7 @@ class Loopback:
         self.thread.join()
         self.socket.close()
         self.context.term()
+        self.transport.close()
 
 
 @pytest.mark.parametrize('method,return_to_zero', [('prefix', True), ('guidance', True), ('none', True),
@@ -236,3 +240,40 @@ def test_remote_checkpoint_identity_over_loopback(client_path, server_path, acce
                 PolicyClient(cfg.policy)
     finally:
         server.close()
+
+
+@pytest.mark.parametrize('open_on_start', [True, False])
+def test_open_gripper_on_start_sets_initial_policy_qpos(tmp_path, open_on_start):
+    cfg = DeployConfig.load(overrides=[
+        'robot.simulated=true', 'cameras.simulated=true',
+        f'robot.open_gripper_on_start={str(open_on_start).lower()}',
+        'robot.return_to_zero_on_exit=false',
+        'cameras.camera_width=32', 'cameras.camera_height=24', 'cameras.camera_warmup_frames=1',
+        'trajectory.inference_mode=sync', 'trajectory.rtc_method=none',
+        'trajectory.execute_steps=3', 'trajectory.horizon=14',
+        'session.max_steps=4', f'recorder.log_root={tmp_path}',
+    ])
+    server = Loopback(cfg)
+    try:
+        run('dry-run', cfg, interactive=False)
+    finally:
+        server.close()
+    episode_reqs = [obs for obs, _, seed in server.requests if seed != 0]
+    assert episode_reqs
+    qpos = np.load(io.BytesIO(episode_reqs[0]['qpos']['data']), allow_pickle=False)
+    assert qpos[6] == pytest.approx(1.0 if open_on_start else 0.0)
+
+
+def test_interactive_opens_gripper_after_prompt_and_before_episode():
+    cfg = DeployConfig.load(overrides=['robot.return_to_zero_on_exit=true'])
+    events = []
+    answers = iter(['', 'q'])
+
+    with patch('deploy.panthera.runner.run_episode', side_effect=lambda *a: events.append('episode')),             patch('deploy.panthera.policy_client.PolicyClient') as client,             patch('deploy.panthera.runner.Cameras'), patch('deploy.panthera.robot.RobotProcess') as robot,             patch('deploy.panthera.recorder.Recorder'),             patch('builtins.input', side_effect=lambda _: (events.append('prompt'), next(answers))[1]):
+        client.return_value.action_horizon = cfg.trajectory.horizon
+        robot.return_value.open_gripper.side_effect = lambda: events.append('open_gripper')
+        robot.return_value.home.side_effect = lambda: events.append('home')
+        robot.return_value.drain_events.side_effect = lambda: []
+        run('dry-run', cfg, interactive=True)
+    assert events == ['open_gripper', 'episode', 'home', 'prompt',
+                      'open_gripper', 'episode', 'home', 'prompt']

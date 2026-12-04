@@ -97,6 +97,8 @@ def _build_output_rows(
     rows: List[Dict[str, Any]] = []
     episode_ranges = _episode_ranges(dataset)
 
+    raw = getattr(dataset, 'dataset', None)
+    frame_ids = raw['frame_index'] if 'frame_index' in getattr(raw, 'column_names', ()) else None
     for dataset_index, episode_index, start, end in tqdm(
             episode_ranges, desc='ARM RA/AW-BC episodes'):
         episode_length = end - start
@@ -119,7 +121,7 @@ def _build_output_rows(
                 'index': global_index,
                 'dataset_index': dataset_index,
                 'episode_index': episode_index,
-                'frame_index': local_frame_idx,
+                'frame_index': int(frame_ids[global_index]) if frame_ids is not None else local_frame_idx,
                 'episode_length': episode_length,
                 'progress': float(frame_progress[local_frame_idx]),
             })

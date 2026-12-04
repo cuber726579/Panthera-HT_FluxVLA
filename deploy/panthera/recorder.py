@@ -93,6 +93,10 @@ class H264VideoWriter:
 class Recorder:
     def __init__(self, directory, config, cameras, parameters):
         self.directory, self.config = Path(directory), config
+        self.dual = parameters.get('dagger', {}).get('enabled', False)
+        self.owns_directory = False
+        self.segments = []
+        self.total_steps = self.human_steps = 0
         self.queue = queue.Queue(maxsize=config.recording_queue_size)
         self.done = threading.Event()
         self.lock = threading.Lock()
@@ -104,6 +108,7 @@ class Recorder:
         args = SimpleNamespace(**vars(config), **vars(cameras))
         try:
             self.directory.mkdir(parents=True, exist_ok=False)
+            self.owns_directory = True
             (self.directory / 'parameters.json').write_text(json.dumps(parameters, indent=2))
             self.files['rollout'] = (self.directory / 'rollout.jsonl').open('w')
             if config.save_observations:
@@ -117,8 +122,14 @@ class Recorder:
                 try:
                     self.writers[key] = H264VideoWriter(path, args)
                 except Exception as exc:
+                    if self.dual:
+                        raise
                     self._drop(exc)
         except Exception as exc:
+            if self.dual:
+                for resource in [*self.writers.values(), *self.files.values()]:
+                    resource.close()
+                raise
             self._drop(exc)
         self.worker = threading.Thread(target=self._run, name='episode-recorder', daemon=True)
         self.worker.start()
@@ -142,7 +153,36 @@ class Recorder:
         self._enqueue('frame', (key, rgb, metadata))
 
     def event(self, **data):
-        self._enqueue('event', data)
+        if not self.dual:
+            self._enqueue('event', data)
+            return
+        # The runner owns this stream. Camera queue pressure must never drop action labels.
+        self.files['rollout'].write(json.dumps(data) + '\n')
+        if data['event'] == 'command':
+            step = data['step']
+            if step != self.total_steps:
+                raise RuntimeError(f'Missing command before step {step}')
+            self.total_steps += 1
+            self.human_steps += int(data['action_source'] == 'human')
+            if not self.segments or self.segments[-1]['segment_id'] != data['segment_id']:
+                self.segments.append(dict(segment_id=data['segment_id'], source=data['action_source'], start_step=step))
+            self.segments[-1]['end_step'] = step
+
+    def finish(self, mode, config, success, score):
+        meta = dict(episode_id=self.directory.name, mode=mode, instruction=config.session.instruction,
+                    policy_model=config.policy.model if mode == 'dagger' else None,
+                    checkpoint_dir=config.policy.checkpoint if mode == 'dagger' else None,
+                    success=success, score=score, total_steps=self.total_steps, human_steps=self.human_steps,
+                    intervention_ratio=self.human_steps/max(1, self.total_steps), segments=self.segments)
+        (self.directory / 'episode_meta.json').write_text(json.dumps(meta, indent=2))
+
+    def discard(self):
+        self.close()
+        if self.worker.is_alive():
+            raise TimeoutError('Recorder still writing; cannot discard')
+        if self.owns_directory:
+            shutil.rmtree(self.directory)
+            self.owns_directory = False
 
     def observation(self, chunk, obs):
         if self.config.save_observations:

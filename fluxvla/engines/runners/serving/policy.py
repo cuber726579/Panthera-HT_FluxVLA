@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+from .zmq_protocol import inference_reuse_options
+
 
 def _as_numpy(tensor: torch.Tensor) -> np.ndarray:
     if tensor.dtype == torch.bfloat16:
@@ -97,6 +99,7 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
         construction = init_empty_weights(include_buffers=False)
     with construction:
         vla = build_vla_from_cfg(model_cfg)
+    has_prepare = callable(getattr(vla, 'prepare_for_inference', None))
 
     ckpt_path = Path(ckpt_path).expanduser().resolve()
     validate_eval_checkpoint(ckpt_path)
@@ -112,13 +115,16 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
             loaded_tensors=sum(shard['loaded'] for shard in report.values()),
             skipped_training_tensors=sum(shard['skipped'] for shard in report.values()))
     else:
-        if ckpt_path.suffix == '.safetensors':
-            checkpoint = load_file(str(ckpt_path), device='cpu')
+        single_safetensors = ckpt_path.suffix == '.safetensors'
+        if single_safetensors:
+            load_device = (str(device) if preserve_checkpoint and not has_prepare
+                           and device.type == 'cuda' else 'cpu')
+            checkpoint = load_file(str(ckpt_path), device=load_device)
         else:
             checkpoint = torch.load(ckpt_path, map_location='cpu')
         if isinstance(checkpoint, dict) and 'model' in checkpoint:
             checkpoint = checkpoint['model']
-        if preserve_checkpoint:
+        if preserve_checkpoint or (has_prepare and single_safetensors):
             vla.load_state_dict(checkpoint, strict=True, assign=True)
         else:
             load_single_checkpoint(vla, checkpoint)
@@ -143,6 +149,8 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
         dataset_cfg, denorm_cfg = inference_data_configs(section)
         dataset_cfg.setdefault('norm_stats', data_stats)
         ds_type = dataset_cfg.get('type', '')
+        if ds_type == 'PrivateInferenceDataset':
+            dataset_cfg.setdefault('output_device', str(device))
         if 'model_path' not in dataset_cfg and 'Libero' not in ds_type:
             dataset_cfg['model_path'] = os.path.dirname(
                 os.path.dirname(ckpt_path))
@@ -171,19 +179,33 @@ class InferencePolicy:
     def __init__(self, vla, dataset, denormalize_action, task_suite_name,
                  device, mixed_precision_dtype, model_dtype, metadata):
         self.device = torch.device(device)
-        self.vla = vla.eval().requires_grad_(False).to(device=self.device, dtype=model_dtype)
+        self.vla = vla.eval().requires_grad_(False)
+        has_prepare = callable(getattr(self.vla, 'prepare_for_inference', None))
+        if not has_prepare:
+            self.vla = self.vla.to(device=self.device, dtype=model_dtype)
+        # The preparation hook can release eager parameters to the meta device.
+        self.metadata = dict(metadata or {})
+        self.metadata['parameter_dtypes'] = sorted({
+            str(param.dtype).removeprefix('torch.') for param in self.vla.parameters()
+            if param.is_floating_point() and param.device.type != 'meta'
+        })
+        if has_prepare:
+            if model_dtype is not None:
+                self.vla = self.vla.to(dtype=model_dtype)
+            self.vla.prepare_for_inference(self.device)
         self.dataset = dataset
+        if (type(self.vla).__name__ == 'PI05FlowMatchingRTCInference' and model_dtype is None
+                and self.dataset is not None and hasattr(self.dataset, '_prefer_nhwc_bf16')):
+            self.dataset._prefer_nhwc_bf16 = True
         self.denormalize_action = denormalize_action
         self.task_suite_name = task_suite_name
         self.mixed_precision_dtype = mixed_precision_dtype
         self.model_dtype = model_dtype
-        self.metadata = dict(metadata or {})
-        self.metadata['parameter_dtypes'] = sorted({
-            str(param.dtype).removeprefix('torch.') for param in vla.parameters()
-            if param.is_floating_point()
-        })
+        self.last_timings: dict[str, float] = {}
 
-    def predict_action(self, obs, unnorm_key='', *, seed=None, stateless=False, rtc=None):
+    def predict_action(self, obs, unnorm_key='', *, seed=None, stateless=False, rtc=None,
+                       reuse_vision: bool = False, reuse_prefill: bool = False):
+        reuse = inference_reuse_options(rtc, reuse_vision, reuse_prefill)
         if rtc is not None:
             method = rtc.get('config', {}).get('method', 'none')
             prefix = rtc.get('prefix_len', 0)
@@ -196,9 +218,10 @@ class InferencePolicy:
         use_vjp = bool(rtc and rtc['config'].get('use_vjp'))
         context = torch.inference_mode(False) if use_vjp else nullcontext()
         with context:
-            return self._predict(obs, unnorm_key, seed, stateless, rtc)
+            return self._predict(obs, unnorm_key, seed, stateless, rtc, reuse)
 
-    def _predict(self, obs, unnorm_key, seed, stateless, rtc):
+    def _predict(self, obs, unnorm_key, seed, stateless, rtc, reuse):
+        start = time.perf_counter()
         if seed is None:
             seed = obs.get('rng_seed')
         denormalize_context = {}
@@ -206,7 +229,15 @@ class InferencePolicy:
             denormalize_context['state'] = np.asarray(
                 obs['qpos'], dtype=np.float32).copy()
 
-        if self.dataset is not None:
+        if (self.dataset is not None and reuse.get('reuse_prefill') and not stateless
+                and type(self.vla).__name__ == 'PI05FlowMatchingRTCInference'
+                and getattr(self.vla, '_cached_prefill_bucket', None) is not None
+                and getattr(self.denormalize_action, 'rtc_state_space', 'model') == 'raw'
+                and 'state' in denormalize_context):
+            # Both RTC action encoding and delta decoding use this request's raw qpos.
+            # The decoder already owns the language, vision and rotary inputs on device.
+            batch = {}
+        elif self.dataset is not None:
             result = self.dataset(obs)
             batch = result[0] if isinstance(result, tuple) else result
             if 'state' not in denormalize_context:
@@ -223,8 +254,10 @@ class InferencePolicy:
             batch['seed'] = seed
         if 'noise' in obs:
             batch['noise'] = torch.as_tensor(obs['noise'])
+        if reuse:
+            batch = dict(batch, **reuse)
 
-        t0 = time.perf_counter()
+        infer_start = time.perf_counter()
         autocast_enabled = (
             self.device.type == 'cuda'
             and self.mixed_precision_dtype in {torch.bfloat16, torch.float16})
@@ -233,7 +266,8 @@ class InferencePolicy:
             for k, v in batch.items():
                 if isinstance(v, torch.Tensor):
                     dtype = self.model_dtype if v.is_floating_point() else None
-                    batch[k] = v.to(device=self.device, dtype=dtype)
+                    if v.device != self.device or (dtype is not None and v.dtype != dtype):
+                        batch[k] = v.to(device=self.device, dtype=dtype)
             if rtc is not None:
                 decoder = self.denormalize_action
                 if getattr(decoder, 'rtc_state_space', 'model') == 'raw':
@@ -245,16 +279,29 @@ class InferencePolicy:
                         rtc['actions'], _as_numpy(batch['states'][0]))
                 batch.update(prev_actions=previous.to(self.device),
                              prefix_len=rtc['prefix_len'], rtc_config=rtc['config'])
+            placement_end = time.perf_counter()
             with _request_rng(seed, self.device):
+                model_start = time.perf_counter()
                 actions = self.vla.predict_action(**batch)
-        infer_time = time.perf_counter() - t0
+                model_end = time.perf_counter()
+        infer_end = time.perf_counter()
+        infer_time = infer_end - infer_start
 
+        actions = _as_numpy(actions)
         if self.denormalize_action is not None:
             if 'states' in batch:
                 denormalize_context['model_state'] = batch['states']
             d = self.denormalize_action(
-                dict(action=_as_numpy(actions), task_suite_name=self.task_suite_name,
+                dict(action=actions, task_suite_name=self.task_suite_name,
                      **denormalize_context))
-            return np.asarray(d, dtype=np.float32), infer_time
+            actions = np.asarray(d, dtype=np.float32)
 
-        return _as_numpy(actions), infer_time
+        end = time.perf_counter()
+        self.last_timings = dict(
+            preprocess_s=infer_start - start,
+            h2d_and_rtc_s=placement_end - infer_start,
+            model_infer_s=model_end - model_start,
+            infer_s=infer_time,  # Includes placement, RTC and the request RNG context.
+            postprocess_s=end - infer_end,
+            total_s=end - start)
+        return actions, infer_time

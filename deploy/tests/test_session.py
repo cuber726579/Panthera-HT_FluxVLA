@@ -1,10 +1,12 @@
 """Drive two complete episodes through the real client, cameras and spawned servo."""
+from contextlib import closing
 from dataclasses import replace
 import io
 import json
 import threading
 import time
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import msgpack
 import numpy as np
@@ -13,7 +15,7 @@ import zmq
 
 from deploy.panthera.config import DeployConfig
 from deploy.panthera.policy_client import PolicyClient, local_endpoint
-from deploy.panthera.runner import run
+from deploy.panthera.runner import run, run_episode
 from deploy.panthera.trajectory import DelayBudget
 
 
@@ -63,6 +65,136 @@ class Loopback:
         self.thread.join()
         self.socket.close()
         self.context.term()
+
+
+def test_poll_wakes_on_loopback_reply():
+    cfg = DeployConfig.load()
+    ready, release = threading.Event(), threading.Event()
+
+    def delayed_reply(_):
+        ready.set()
+        release.wait(2)
+        time.sleep(.0015)
+
+    with closing(Loopback(cfg, on_predict=delayed_reply)), closing(PolicyClient(cfg.policy)) as client:
+        ident = client.submit({})
+        assert ready.wait(2)
+        start = time.monotonic()
+        release.set()
+        reply = client.poll(timeout_s=.05)
+        elapsed = time.monotonic() - start
+        assert reply['request_id'] == ident
+        assert elapsed < .010, elapsed
+
+
+def test_poll_rounds_up_submillisecond_wait_without_request_deadline():
+    client = PolicyClient.__new__(PolicyClient)
+    client.pending, client.poller, client.socket = 1, Mock(), Mock()
+    client.poller.poll.return_value = []
+    assert client.poll(timeout_s=.0002) is None
+    client.poller.poll.assert_called_once_with(1)
+
+
+def test_poll_caps_wait_at_request_deadline_and_reconnects():
+    cfg = DeployConfig.load()
+    release = threading.Event()
+    with closing(Loopback(cfg, on_predict=lambda _: release.wait(2))), closing(PolicyClient(cfg.policy)) as client:
+        old_socket = client.socket
+        client.submit({})
+        start = time.monotonic()
+        client.deadline = start + .005
+        try:
+            with pytest.raises(TimeoutError, match='timed out'):
+                client.poll(timeout_s=.05)
+            elapsed = time.monotonic() - start
+            assert .005 <= elapsed < .04, elapsed
+            assert old_socket.closed and client.socket is not old_socket
+            assert client.pending is None and client.poll(timeout_s=.05) is None
+        finally:
+            release.set()
+        ident = client.submit({})
+        assert client._wait()['request_id'] == ident
+
+
+@pytest.mark.parametrize('boundary_ns', [None, 7_000_000])
+def test_runner_polls_to_reply_or_exact_reservation_boundary(boundary_ns):
+    cfg = DeployConfig.load()
+    robot, cameras, client, recorder, budget = (Mock() for _ in range(5))
+    status = dict(cursor=0, remaining=0, velocity=np.zeros(7), tick_ns=0)
+    robot.snapshot.side_effect = [status] * 3 + [dict(status, cursor=cfg.session.max_steps)]
+    robot.drain_events.return_value = []
+    reservation = SimpleNamespace(prefix_len=0, origin_ns=0, boundary_ns=boundary_ns, rtc_actions=None)
+    robot.reserve.return_value = reservation, np.zeros(7), np.zeros(7)
+    cameras.read_latest.return_value = {}, {}
+    client.submit.return_value = 1
+    budget.trigger_after.return_value = 1
+    now_ns, waits = 0, []
+
+    def poll(timeout_s):
+        nonlocal now_ns
+        waits.append(timeout_s)
+        now_ns += round(timeout_s * 1e9)
+        if boundary_ns is None and len(waits) == 2:
+            return dict(request_id=1, actions=np.zeros((1, 7)), rtc_method='none')
+
+    client.poll.side_effect = poll
+    with patch('deploy.panthera.runner.time') as clock:
+        clock.monotonic_ns.side_effect = lambda: now_ns
+        clock.monotonic.side_effect = lambda: now_ns * 1e-9
+        run_episode(cfg, robot, cameras, client, recorder, budget)
+        clock.sleep.assert_not_called()
+    if boundary_ns is None:
+        assert waits == pytest.approx([.005, .005])
+        robot.submit.assert_called_once()
+    else:
+        assert waits == pytest.approx([.005, .002])
+        client.cancel_pending.assert_called_once()
+        assert recorder.event.call_args.kwargs['discard_reason'] == 'deadline'
+
+
+@pytest.mark.parametrize('failure', ['rejected', 'timeout', 'deadline'])
+def test_episode_prefill_interval_and_recovery(failure):
+    cfg = DeployConfig.load(overrides=['policy.model=PI05FlowMatchingRTCInference',
+                                       'trajectory.prefill_interval=2'])
+    robot, cameras, client, recorder, budget = (Mock() for _ in range(5))
+    prefixes = [0, 2, 2, 2, 2, 0, 2]  # Request 3 fails. Recovery has a nonzero prefix.
+    expected = [False, True, False, False, True, False, True]
+    status = dict(cursor=0, remaining=2, velocity=np.zeros(7), tick_ns=0)
+    robot.snapshot.side_effect = [dict(status, cursor=i) for i in range(len(prefixes)) for _ in range(2)] + [
+        dict(status, cursor=cfg.session.max_steps)]
+    robot.drain_events.return_value = []
+    robot.reserve.side_effect = [
+        (SimpleNamespace(prefix_len=p, rtc_actions=np.zeros((5, 7)), origin_ns=0,
+                         boundary_ns=0 if i == 2 and failure == 'deadline' else None),
+         np.zeros(7), np.zeros(7)) for i, p in enumerate(prefixes)]
+    cameras.read_latest.return_value = {}, {}
+    budget.steps.return_value = budget.trigger_after.return_value = 1
+    client.submit.side_effect = range(len(prefixes))
+    replies = [dict(request_id=i, rtc_method='prefix', actions=np.zeros((5, 7))) for i in range(len(prefixes))]
+    if failure == 'rejected':
+        robot.submit.side_effect = [i != 2 for i in range(len(prefixes))]
+    else:
+        replies[2] = TimeoutError() if failure == 'timeout' else None
+        robot.submit.return_value = True
+    client.poll.side_effect = replies
+    run_episode(cfg, robot, cameras, client, recorder, budget)
+    assert [c.kwargs['reuse_prefill'] for c in client.submit.call_args_list] == expected
+    for event in ('inference_request', 'prediction'):
+        assert [c.kwargs['reuse_prefill'] for c in recorder.event.call_args_list
+                if c.kwargs['event'] == event] == expected
+    assert client.cancel_pending.call_count == int(failure == 'deadline')
+
+
+def test_warmup_captures_decode_only_before_measuring():
+    client = PolicyClient.__new__(PolicyClient)
+    client.submit = Mock()
+    client._wait = Mock(return_value=dict(actions=np.zeros((50, 7))))
+    rtc = dict(actions=np.zeros((50, 7)))
+    times = client.warmup({}, runs=3, rtc=rtc, prefill_interval=2)
+    calls = [c.kwargs for c in client.submit.call_args_list]
+    assert len(times) == 3 and calls[0]['rtc'] is None
+    assert all(c['rtc'] is rtc for c in calls[1:])
+    assert [c['reuse_prefill'] for c in calls] == [False, False, True, False, True, False]
 
 
 @pytest.mark.parametrize('method,return_to_zero', [('prefix', True), ('guidance', True), ('none', True),

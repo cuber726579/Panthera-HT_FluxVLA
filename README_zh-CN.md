@@ -1150,7 +1150,7 @@ bash deploy/scripts/panthera.sh dagger --config "$profile" "${sim[@]}"
 
 默认按空格暂停策略并进入 `ALIGNING`。从臂制动并保持，主臂对齐从臂的实测位姿，对齐完成即进入 `HUMAN` 并开始标记人工帧，主臂静止时也会打标。`teleop` 回合开局自动对齐后进入 `HUMAN`。`dagger` 在对齐或人工接管期间再按空格可交还策略。主从关节偏差持续超限或对齐超时会进入 HOLD，可再次请求对齐。策略或人工控制时，从臂六个关节的跟踪误差超限会触发 FAULT，双臂立即停机。夹爪接触物体产生的位置差不影响对齐和跟踪判定。脚踏板使用 `dagger.trigger_backend=evdev`，指定 `trigger_device`、`trigger_key`，可选 `trigger_mode=hold`（按下接管，松开交还）。终端键盘只支持切换。可用 `dagger.auto_takeover=true` 启用握住检测。
 
-回合中按 `s/f/d/q` 可成功保存、失败保存、丢弃或退出；到达步数上限或 Ctrl+C 后也可在打标提示输入 `s 4` 等 1–5 分评级。退出时未打标的回合保存为 `success=null`。数据目录包含双路视频、帧时间戳、逐拍命令和 `episode_meta.json`。人工段的 `action_sdk` 为同拍主臂读数，策略段为投影前目标；两者都保留夹爪原始弧度。实际下发命令在 `applied_sdk`。
+回合结束后按 `s` 标记成功，随后输入 1–5 分；按 `f` 标记失败，按 `d` 丢弃，按 `q` 退出。也可输入 `s 4` 直接完成成功和评分。退出时未打标的回合保存为 `success=null`。数据目录包含双路视频、帧时间戳、逐拍命令和 `episode_meta.json`。人工段的 `action_sdk` 为同拍主臂读数，策略段为投影前目标；两者都保留夹爪原始弧度。实际下发命令在 `applied_sdk`。
 
 人工运行的 `python -m deploy.tools.bench_dual_arm` 默认只读；明确指定 `--leader-gravity-comp` 才输出补偿力矩。根据 P99 实测选择 30 的整数倍 `servo_hz`，确认主臂停放位和超时。正常关闭（含 Ctrl+C）时，主动主臂先停放再停机，关闭从臂回零只会让从臂制动后保持原位。两种采集模式的 `--dry-run` 仅保证从臂只读；主臂默认主动，可设置 `dagger.leader_active_in_dry_run=false`。
 

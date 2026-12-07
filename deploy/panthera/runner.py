@@ -169,15 +169,35 @@ def _closing(resource):
 
 def _label(event, interactive):
     keys = {'s': 'end_success', 'f': 'end_fail', 'd': 'discard', 'q': 'quit'}
-    if event or not interactive:
+    if not interactive:
         return event, None
+    if event in ('discard', 'quit', 'end_fail'):
+        return event, None
+    if event == 'end_success':
+        while True:
+            try:
+                answer = input('Score [1–5]: ').strip()
+            except (KeyboardInterrupt, EOFError):
+                return 'end_success', None
+            if answer in ('1', '2', '3', '4', '5'):
+                return 'end_success', int(answer)
+
     while True:
         try:
-            answer = input('Label [s or s 1–5 / f / d / q]: ').strip().lower().split()
+            answer = input('Label [s / f / d / q]: ').strip().lower().split()
         except (KeyboardInterrupt, EOFError):
             return 'quit', None
         if len(answer) == 1 and answer[0] in keys:
-            return keys[answer[0]], None
+            label = keys[answer[0]]
+            if label != 'end_success':
+                return label, None
+            while True:
+                try:
+                    score = input('Score [1–5]: ').strip()
+                except (KeyboardInterrupt, EOFError):
+                    return 'end_success', None
+                if score in ('1', '2', '3', '4', '5'):
+                    return 'end_success', int(score)
         if len(answer) == 2 and answer[0] == 's' and answer[1] in ('1', '2', '3', '4', '5'):
             return 'end_success', int(answer[1])
 
@@ -191,17 +211,17 @@ def _print_controls(mode, config, directory):
                   if mode == 'dagger' else '在 HOLD 状态下重新对齐并恢复 HUMAN 遥操')
         print('快捷键（终端前台直接按，无需回车）:', flush=True)
         print(f'  {key:<7} {toggle}', flush=True)
-        print('  s       标记本回合成功（end_success）并结束回零', flush=True)
+        print('  s       标记本回合成功并结束回零，随后输入 1–5 分', flush=True)
         print('  f       标记本回合失败（end_fail）并结束回零', flush=True)
         print('  d       丢弃本回合（删除该回合目录）', flush=True)
         print('  q       结束并退出采集', flush=True)
-        print('  Ctrl+C  中断当前回合，回零后进入终端交互打标（可输入 s 1–5 带质量评分）', flush=True)
+        print('  Ctrl+C  中断当前回合，回零后输入成功/失败，成功后再输入 1–5 分', flush=True)
     elif d.trigger_backend == 'evdev':
         action = '踩住接管 / 松开交还' if d.trigger_mode == 'hold' else '踩踏切换接管 / 交还'
         print(f'脚踏触发器 ({d.trigger_device}, {key}): {action}', flush=True)
-        print('  Ctrl+C  中断当前回合，回零后进入终端交互打标（s [1–5] / f / d / q）', flush=True)
+        print('  Ctrl+C  中断当前回合，回零后输入成功/失败，成功后再输入 1–5 分', flush=True)
     else:
-        print('  Ctrl+C  中断当前回合，回零后进入终端交互打标（s [1–5] / f / d / q）', flush=True)
+        print('  Ctrl+C  中断当前回合，回零后输入成功/失败，成功后再输入 1–5 分', flush=True)
     if mode == 'dagger' and d.auto_takeover and d.shadow_track:
         print(f'  [自动接管已开启] 握住主臂偏离 > {d.grab_threshold_rad} rad 持续 {d.grab_time_s}s 自动接管',
               flush=True)

@@ -274,5 +274,5 @@ stateDiagram-v2
 
 - 双臂循环单列在 `dual_control.py`，由原 `RobotProcess` 启动，保持原有进程拓扑。切换期间有非零速度的拍记录为 `braking`，停稳后记录为 `aligning`；等待首次策略块或缓冲耗尽的拍也没有策略标签。RTC 保留前缀的点额外记录产生该点的策略块版本和块内索引，回放可逐点核验原始意图。
 - 读取器同时兼容多种 LeRobot 元数据。导出使用 v2.1 的逐回合 parquet、视频和 JSONL 元数据，扩展列可直接读取。SFT 分段重新编号；ARM 的 `frame_index` 对应原始控制拍，`timestamp` 对应剔除无效帧后的视频。原 ARM 读取器在推理时强制要求 `progress`，现仅训练必须有该标签。进度脚本输出保留原始帧号，避免剔帧后的错误关联。
-- 终端无法报告松键，键盘支持 toggle；hold 使用 evdev。按 q 或非交互回合自然结束时，未打标的 `success` 和 `score` 均为空；成功或失败可用结束键指定。
+- 终端无法报告松键，键盘支持 toggle；hold 使用 evdev。每条交互回合结束后询问成功或失败，成功后继续询问 1–5 分。按 q 或非交互回合自然结束时，未打标的 `success` 和 `score` 均为空。
 - 测试主机拒绝 TCP/IPC 绑定时，测试夹具采用同进程 ZMQ 传输；CPU serving 用轻量导入。GPU checkpoint 对照测试继续按原条件跳过。软件离线测试未打开串口或构造任一 SDK 后端。

@@ -23,7 +23,7 @@ from deploy.tools.replay_action_smoothing import replay
 
 
 def config(*overrides):
-    return DeployConfig.load(overrides=['dagger.enabled=true', 'dagger.wait_for_leader_motion=false',
+    return DeployConfig.load(overrides=['dagger.enabled=true',
         'robot.simulated=true', 'dagger.leader_simulated=true', 'cameras.simulated=true',
         'dagger.trigger_backend=none', 'cameras.camera_warmup_frames=1',
         'cameras.camera_width=32', 'cameras.camera_height=24',
@@ -43,9 +43,6 @@ def control(cfg):
     'dagger.leader_motor_timeout_ms=501', 'dagger.gravity_torque_limit=[30,1,1,1,1,1]',
     'dagger.teleop_acceleration=3', 'dagger.teleop_velocity=2', 'dagger.leader_rest_pose=[4,0,0,0,0,0]',
     'dagger.trigger_backend=evdev', 'dagger.leader_config=${SDK_ROOT}/panthera_python/robot_param/Follower.yaml',
-    'dagger.armed_joint_threshold_rad=0', 'dagger.armed_gripper_threshold_rad=0',
-    'dagger.armed_motion_time_s=-0.1', 'dagger.armed_kp_scale=1.5',
-    'dagger.armed_kp_scale=-0.1', 'dagger.armed_joint_threshold_rad=0.6',
     'dagger.align_kp_scale=0', 'dagger.align_kp_scale=4'])
 def test_invalid_config(bad):
     with pytest.raises(ValueError):
@@ -291,7 +288,7 @@ def test_hardware_independent_keyboard_pause_and_disablement():
             os.write(master, b' ')
             assert trigger.poll(0, 'POLICY') == 'takeover'
             os.write(master, b' ')
-            assert trigger.poll(1, 'ARMED') == 'handback'
+            assert trigger.poll(1, 'ALIGNING') == 'handback'
             os.write(master, b's')
             assert trigger.poll(2, 'HUMAN') == 'end_success'
             with trigger.paused():
@@ -881,202 +878,31 @@ def test_leader_homing_is_slow_smooth_and_synced_with_follower():
     assert abs(f_done - l_done) < 0.25
 
 
-def test_armed_waits_for_leader_motion_holds_impedance_and_supports_cancel():
-    from types import SimpleNamespace
-    from deploy.panthera.leader import LeaderDriver
-
-    # Default DAgger YAML enables ARMED with steady anti-droop impedance parameters.
-    dagger_yaml = DeployConfig.load(Path('deploy/configs/openpi_panthera_15000_dagger.yaml'),
-                                    overrides=['robot.simulated=true', 'dagger.leader_simulated=true'])
-    assert dagger_yaml.dagger.align_tolerance_rad == pytest.approx(.12)
-    assert dagger_yaml.dagger.align_kp_scale == pytest.approx(1.5)
-    assert dagger_yaml.dagger.wait_for_leader_motion is True
-    assert dagger_yaml.dagger.armed_joint_threshold_rad == pytest.approx(.025)
-    assert dagger_yaml.dagger.armed_gripper_threshold_rad == pytest.approx(.05)
-    assert dagger_yaml.dagger.armed_motion_time_s == pytest.approx(.02)
-    assert dagger_yaml.dagger.armed_kp_scale == pytest.approx(.5)
-
-    cfg = config('dagger.wait_for_leader_motion=true', 'dagger.armed_joint_threshold_rad=0.06',
-                 'dagger.armed_gripper_threshold_rad=0.12', 'dagger.armed_motion_time_s=0.10',
-                 'dagger.armed_kp_scale=0.6')
+@pytest.mark.parametrize('episode', ['dagger', 'teleop'])
+def test_alignment_starts_human_control_with_stationary_leader(episode):
+    cfg = DeployConfig.load(Path('deploy/configs/openpi_panthera_15000_dagger.yaml'),
+                            overrides=['robot.simulated=true', 'dagger.leader_simulated=true'])
     ctrl = control(cfg)
     period = ctrl.buffer.period_ns
-    now = 0
     pose = np.array([.1, .2, .1, 0., 0., 0., .8])
+    ctrl.begin(episode, 0)
+    if episode == 'dagger':
+        ctrl.follower_tick(0, pose, pose, False)
+        ctrl.request('takeover', period)
 
-    # 1. DAgger takeover enters ALIGNING -> ARMED and stays ARMED while leader is stationary or jitters.
-    ctrl.begin('dagger', now)
-    ctrl.follower_tick(now, pose, pose, False)
-    ctrl.request('takeover', now + period)
-    row_align = ctrl.follower_tick(now + period, pose, pose, False)
-    assert row_align['action_source'] == 'aligning' and ctrl.mode == 'ALIGNING'
-    row_armed = ctrl.follower_tick(now + 2 * period, pose, pose, False)
-    assert ctrl.mode == 'ARMED' and not ctrl.can_infer()
-    assert row_armed['action_source'] == 'armed' and not row_armed['is_intervention'] and row_armed['action_sdk'] is None
+    now = period if episode == 'dagger' else 0
+    row = ctrl.follower_tick(now, pose, pose, False)
+    assert ctrl.mode == 'ALIGNING'
+    assert row['action_source'] == 'aligning' and not row['is_intervention']
+    assert row['action_sdk'] is None
 
-    # Verify leader uses scaled impedance (anti-droop) anchored at armed_anchor.
-    l_dev = Mock(motor_count=6)
-    l_states = [SimpleNamespace(fault=0, time=10, position=float(v), velocity=0., torque=0.) for v in pose]
-    l_dev.get_current_state.return_value = l_states[:6]
-    l_dev.get_current_state_gripper.return_value = l_states[-1]
-    l_dev.get_Gravity.return_value = np.zeros(6)
-    l_dev.get_friction_compensation.return_value = np.zeros(6)
-    l_dev.gripper_control_MIT.return_value = True
-    l_dev.pos_vel_tqe_kp_kd.return_value = True
-    leader = LeaderDriver(cfg, False, l_dev)
-    lq, lv = leader.feedback()
-    ctrl.leader_tick(leader, lq, lv, pose)
-    arm_pos, _, _, kp, kd = l_dev.pos_vel_tqe_kp_kd.call_args.args
-    np.testing.assert_allclose(arm_pos, pose[:6])
-    np.testing.assert_allclose(kp, [k * .6 for k in cfg.dagger.shadow_kp])
-    np.testing.assert_allclose(kd, [k * .6 for k in cfg.dagger.shadow_kd])
-    g_pos, _, _, g_kp, g_kd = l_dev.gripper_control_MIT.call_args.args
-    assert g_pos == pytest.approx(pose[6])
-    assert g_kp == pytest.approx(cfg.dagger.gripper_shadow_kp * .6)
-    assert g_kd == pytest.approx(cfg.dagger.gripper_shadow_kd * .6)
+    row = ctrl.follower_tick(now + period, pose, pose, False)
+    assert ctrl.mode == 'HUMAN' and not ctrl.can_infer()
+    assert row['action_source'] == 'human' and row['is_intervention']
+    assert row['action_sdk'] == row['applied_sdk'] == pose.tolist()
+    assert row['step'] == (2 if episode == 'dagger' else 1)
 
-    # Sub-threshold drift (0.04 rad) and short spike (< 0.10 s) must NOT trigger HUMAN.
-    sub_pose = pose.copy()
-    sub_pose[0] += .04
-    for k in range(3, 10):
-        row = ctrl.follower_tick(now + k * period, pose, sub_pose, False)
-        assert ctrl.mode == 'ARMED' and row['action_source'] == 'armed'
-    moved_pose = pose.copy()
-    moved_pose[0] += .08
-    # Two ticks (~33 ms elapsed) then return to anchor resets debounce.
-    ctrl.follower_tick(now + 10 * period, pose, moved_pose, False)
-    ctrl.follower_tick(now + 11 * period, pose, moved_pose, False)
-    assert ctrl.mode == 'ARMED'
-    ctrl.follower_tick(now + 12 * period, pose, pose, False)
-    assert ctrl.mode == 'ARMED' and ctrl.armed_moved_since is None
-
-    # Sustained joint displacement >= 0.10 s triggers HUMAN and switches leader to gravity comp.
-    for k in range(13, 18):
-        row = ctrl.follower_tick(now + k * period, pose, moved_pose, False)
-        if ctrl.mode == 'HUMAN':
-            break
-    assert ctrl.mode == 'HUMAN' and row['action_source'] == 'human' and row['is_intervention']
-    assert row['action_sdk'] == moved_pose.tolist()
-    ctrl.leader_tick(leader, moved_pose, np.zeros(7), pose)
-    _, _, _, kp_h, kd_h = l_dev.pos_vel_tqe_kp_kd.call_args.args
-    assert not np.any([kp_h, kd_h])
-
-    # 2. Pressing handback directly from ARMED returns to HANDING_BACK without recording human frames.
-    ctrl2 = control(cfg)
-    ctrl2.begin('dagger', now)
-    ctrl2.follower_tick(now, pose, pose, False)
-    ctrl2.request('takeover', now + period)
-    ctrl2.follower_tick(now + period, pose, pose, False)
-    ctrl2.follower_tick(now + 2 * period, pose, pose, False)
-    assert ctrl2.mode == 'ARMED'
-    ctrl2.request('handback', now + 3 * period)
-    row_hb = ctrl2.follower_tick(now + 3 * period, pose, pose, False)
-    assert ctrl2.mode == 'HANDING_BACK' and row_hb['action_source'] == 'braking' and ctrl2.can_infer()
-
-    # 3. Teleop mode also enters ARMED first, ignores handback, and triggers on gripper motion too.
-    ctrl3 = control(cfg)
-    ctrl3.begin('teleop', now)
-    ctrl3.follower_tick(now, pose, pose, False)
-    ctrl3.follower_tick(now + period, pose, pose, False)
-    assert ctrl3.mode == 'ARMED'
-    ctrl3.request('handback', now + 2 * period)
-    assert ctrl3.mode == 'ARMED'
-    grip_moved = pose.copy()
-    grip_moved[6] += .15
-    for k in range(2, 8):
-        row = ctrl3.follower_tick(now + k * period, pose, grip_moved, False)
-        if ctrl3.mode == 'HUMAN':
-            break
-    assert ctrl3.mode == 'HUMAN' and row['action_source'] == 'human'
-
-    # 4. auto_takeover skips ARMED because the operator is already moving the leader.
-    cfg_auto = config('dagger.wait_for_leader_motion=true', 'dagger.auto_takeover=true',
-                      'dagger.grab_time_s=0.05', 'dagger.align_tolerance_rad=0.25')
-    ctrl4 = control(cfg_auto)
-    ctrl4.begin('dagger', now)
-    ctrl4.leader_target = np.zeros(7)
-    pulled = np.array([.2, 0., 0., 0., 0., 0., 0.])
-    for k in range(8):
-        ctrl4.follower_tick(now + k * period, np.zeros(7), pulled, False)
-        if ctrl4.mode == 'HUMAN':
-            break
-    assert ctrl4.mode == 'HUMAN'
-
-    # 5. 180 Hz sub-tick detection triggers in ~22 ms (4 servo ticks) before the next 30 Hz control tick.
-    cfg_fast = config('dagger.wait_for_leader_motion=true', 'dagger.armed_joint_threshold_rad=0.02',
-                      'dagger.armed_motion_time_s=0.02', 'dagger.armed_kp_scale=0.4')
-    ctrl5 = control(cfg_fast)
-    servo_ns = round(1e9 / cfg_fast.dagger.servo_hz)
-    ctrl5.begin('dagger', 0)
-    ctrl5.follower_tick(0, pose, pose, False)
-    ctrl5.request('takeover', period)
-    ctrl5.follower_tick(period, pose, pose, False)
-    ctrl5.follower_tick(2 * period, pose, pose, False)
-    assert ctrl5.mode == 'ARMED'
-    small_push = pose.copy()
-    small_push[0] += .025
-    # Sub-ticks 1..4 (elapsed 0..16.7 ms < 20 ms) stay ARMED; sub-tick 5 (22.2 ms >= 20 ms, < 33.3 ms) triggers HUMAN!
-    assert not ctrl5.check_armed_motion(2 * period + 1 * servo_ns, small_push)
-    assert not ctrl5.check_armed_motion(2 * period + 2 * servo_ns, small_push)
-    assert not ctrl5.check_armed_motion(2 * period + 3 * servo_ns, small_push)
-    assert not ctrl5.check_armed_motion(2 * period + 4 * servo_ns, small_push)
-    assert ctrl5.mode == 'ARMED'
-    assert ctrl5.check_armed_motion(2 * period + 5 * servo_ns, small_push)
-    assert ctrl5.mode == 'HUMAN'
-
-
-class DelayedMotionLeader(SimulatedLeaderBackend):
-    """Holds still for 60 servo ticks (~0.33 s) in ARMED, pushes joint 0 by +0.12 rad for 120 ticks, then releases."""
-    def __init__(self, c, dry):
-        super().__init__(c, dry)
-        self.armed_ticks = 0
-        self.armed_anchor = None
-        self.push_ticks = 0
-
-    def send_impedance(self, target7, kp, kd, tau_ff=None, *, gripper_kp=None, gripper_kd=None, gripper_tau_ff=0.):
-        super().send_impedance(target7, kp, kd, tau_ff, gripper_kp=gripper_kp, gripper_kd=gripper_kd,
-                               gripper_tau_ff=gripper_tau_ff)
-        if np.allclose(kp, [k * self.d.armed_kp_scale for k in self.d.shadow_kp]):
-            self.armed_ticks += 1
-            if self.armed_anchor is None:
-                self.armed_anchor = target7.copy()
-
-    def feedback(self):
-        if self.armed_anchor is not None and self.armed_ticks >= 60 and self.push_ticks < 120:
-            self.push_ticks += 1
-            previous = self.q.copy()
-            self.q = self.armed_anchor.copy()
-            self.q[0] += .12
-            self.tick += 1
-            return self.q.copy(), (self.q - previous) * self.d.servo_hz
-        return super().feedback()
-
-
-def test_armed_end_to_end_dagger_recording_excludes_armed_frames(tmp_path, capsys):
-    cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=65', 'trajectory.execute_steps=5',
-                 'trajectory.rtc_delay_steps=3', 'dagger.follower_teleop_mode=mit_all',
-                 'dagger.wait_for_leader_motion=true', 'dagger.armed_joint_threshold_rad=0.02',
-                 'dagger.armed_motion_time_s=0.02', 'dagger.armed_kp_scale=0.4',
-                 'dagger.trigger_backend=keyboard', 'robot.return_to_zero_on_exit=false')
-    trigger = ScriptedTrigger([(6, 'takeover'), (58, 'end_success')])
-    server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.005))
-    robot = RobotProcess(cfg, leader_factory=DelayedMotionLeader)
-    try:
-        with patch('deploy.panthera.robot.RobotProcess', return_value=robot):
-            run('dagger', cfg, interactive=False, trigger=trigger)
-    finally:
-        server.close()
-
-    out = capsys.readouterr().out
-    assert 'ALIGNING -> ARMED' in out and 'ARMED -> HUMAN' in out
-    directory, = tmp_path.iterdir()
-    rows = [json.loads(l) for l in (directory / 'rollout.jsonl').read_text().splitlines()]
-    commands = [r for r in rows if r['event'] == 'command']
-    armed = [r for r in commands if r['action_source'] == 'armed']
-    human = [r for r in commands if r['action_source'] == 'human']
-    assert len(armed) >= 5 and len(human) >= 5
-    assert armed[-1]['step'] < human[0]['step']
-    assert all(not r['is_intervention'] and r['action_sdk'] is None for r in armed)
-    meta = json.loads((directory / 'episode_meta.json').read_text())
-    assert meta['human_steps'] == len(human)
-    assert any(seg['source'] == 'armed' for seg in meta['segments'])
+    moved = pose.copy()
+    moved[0] += .001
+    row = ctrl.follower_tick(now + 2 * period, pose, moved, False)
+    assert row['action_sdk'] == row['applied_sdk'] == moved.tolist()

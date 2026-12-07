@@ -79,11 +79,6 @@ class DaggerConfig:
     align_tolerance_rad: float = .05
     align_timeout_s: float = 5.
     align_kp_scale: float = 1.5
-    wait_for_leader_motion: bool = True
-    armed_joint_threshold_rad: float = .025
-    armed_gripper_threshold_rad: float = .05
-    armed_motion_time_s: float = .02
-    armed_kp_scale: float = .5
     teleop_velocity: float = .8
     teleop_acceleration: float = 2.
     teleop_tracking_error: float = .5
@@ -158,14 +153,11 @@ class DaggerConfig:
         if self.trigger_backend == 'keyboard' and self.trigger_mode == 'hold':
             raise ValueError('Hold requires evdev key-release events; use keyboard with toggle')
         if (min(self.shadow_velocity, self.align_velocity, self.align_tolerance_rad, self.align_timeout_s,
-                self.armed_joint_threshold_rad, self.armed_gripper_threshold_rad,
                 self.teleop_velocity, self.teleop_acceleration, self.teleop_tracking_error, self.divergence_limit_rad,
                 self.divergence_time_s, self.grab_threshold_rad, self.grab_time_s, self.friction_vel_threshold,
                 self.leader_gripper_vel_threshold, self.leader_gripper_torque_limit,
                 self.follower_teleop_gripper_torque) <= 0
                 or not 0. < self.align_kp_scale <= 3.
-                or self.armed_motion_time_s < 0 or not 0. <= self.armed_kp_scale <= 1.
-                or self.armed_joint_threshold_rad >= self.teleop_tracking_error
                 or min(self.follower_teleop_gripper_kp, self.follower_teleop_gripper_kd,
                        self.leader_gripper_friction_coulomb, self.leader_gripper_friction_viscous,
                        self.leader_gripper_force_feedback) < 0

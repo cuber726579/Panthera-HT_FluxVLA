@@ -43,10 +43,7 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
             step = int(status['step'])
             if control_mode and control_mode != last_mode:
                 suffix = f' ({reason})' if control_mode == 'HOLD' and reason else ''
-                if control_mode == 'ARMED':
-                    suffix = (' (策略已暂停，移动主臂开始 DAgger 录制，或再次触发恢复 POLICY)'
-                              if client is not None else ' (就绪，移动主臂开始遥操录制)')
-                elif control_mode == 'HOLD' and reason == 'align_timeout':
+                if control_mode == 'HOLD' and reason == 'align_timeout':
                     diff = np.round(status['leader_measured'][:6] - status['measured'][:6], 3).tolist()
                     tol = config.dagger.align_tolerance_rad
                     suffix = (f' (align_timeout: tol={tol:.3f} rad, L-F={diff}; '
@@ -190,12 +187,8 @@ def _print_controls(mode, config, directory):
     key = 'Space' if d.trigger_key == 'space' else d.trigger_key
     print(f'\n[{mode}] Episode started -> {directory}', flush=True)
     if d.trigger_backend == 'keyboard':
-        if d.wait_for_leader_motion:
-            toggle = ('暂停 POLICY 进入 ARMED（移动主臂开始 HUMAN 录制），ARMED/HUMAN 时再按交还 POLICY，HOLD 时按重新接管'
-                      if mode == 'dagger' else '在 HOLD 状态下重新对齐进入 ARMED（移动主臂恢复 HUMAN 遥操）')
-        else:
-            toggle = ('在 POLICY <-> HUMAN 之间切换（HOLD 时按也可重新发起接管）'
-                      if mode == 'dagger' else '在 HOLD 状态下重新对齐并恢复 HUMAN 遥操')
+        toggle = ('暂停 POLICY 并对齐，对齐完成即进入 HUMAN，接管中再按交还 POLICY，HOLD 时按重新接管'
+                  if mode == 'dagger' else '在 HOLD 状态下重新对齐并恢复 HUMAN 遥操')
         print('快捷键（终端前台直接按，无需回车）:', flush=True)
         print(f'  {key:<7} {toggle}', flush=True)
         print('  s       标记本回合成功（end_success）并结束回零', flush=True)

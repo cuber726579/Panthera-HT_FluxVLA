@@ -30,8 +30,6 @@ class DualControl:
         self.mode, self.reason = 'HOLD', ''
         self.step = self.segment = self.plan = 0
         self.grab_since = self.diverged_since = None
-        self.armed_anchor = self.armed_moved_since = None
-        self._skip_armed = False
         self.brake_human = False
         self.origins = {}
         self.source = None
@@ -48,8 +46,6 @@ class DualControl:
         self.buffer.clear()
         self.mode, self.reason, self.entered = mode, reason, now
         self.grab_since = self.diverged_since = None
-        self.armed_anchor = self.armed_moved_since = None
-        self._skip_armed = False
         self.leader_v = np.zeros(6)
         self._homing_follower_speed = self._homing_leader_speed = None
 
@@ -69,7 +65,7 @@ class DualControl:
             self.change('HOLD', now, 'policy_timeout')
         elif event == 'takeover' and self.mode in ('POLICY', 'HOLD', 'HANDING_BACK'):
             self.change('ALIGNING', now)
-        elif event == 'handback' and self.episode == 'dagger' and self.mode in ('ALIGNING', 'ARMED', 'HUMAN'):
+        elif event == 'handback' and self.episode == 'dagger' and self.mode in ('ALIGNING', 'HUMAN'):
             self.change('HANDING_BACK', now)
 
     def can_infer(self):
@@ -144,26 +140,6 @@ class DualControl:
         self._homing_follower_speed, self._homing_leader_speed = v_f, v_l
         return v_f, v_l
 
-    def check_armed_motion(self, now, leader):
-        if self.mode != 'ARMED':
-            return False
-        if self.armed_anchor is None:
-            self.armed_anchor = leader.copy()
-            self.leader_target = np.clip(leader, self.limits.lower, self.limits.upper)
-        joint_moved = float(np.max(np.abs(leader[:6] - self.armed_anchor[:6]))) > self.d.armed_joint_threshold_rad
-        grip_moved = abs(float(leader[6] - self.armed_anchor[6])) > self.d.armed_gripper_threshold_rad
-        if joint_moved or grip_moved:
-            if self.armed_moved_since is None:
-                self.armed_moved_since = now
-        else:
-            self.armed_moved_since = None
-        if (self.armed_moved_since is not None
-                and now - self.armed_moved_since >= self.d.armed_motion_time_s * 1e9):
-            self.mode = 'HUMAN'
-            self.armed_anchor = self.armed_moved_since = None
-            return True
-        return False
-
     def follower_tick(self, now, measured, leader, dry_run, *, leader_vel=None, follower_vel=None,
                       home_follower=True, open_gripper=False, leader_active=True):
         if self.q is None:
@@ -180,7 +156,6 @@ class DualControl:
             self.grab_since = (self.grab_since or now) if grabbed else None
             if self.grab_since is not None and now - self.grab_since >= self.d.grab_time_s * 1e9:
                 self.change('ALIGNING', now)
-                self._skip_armed = True
         if self.mode == 'POLICY':
             due = self.buffer.points[0][0] if self.buffer.points else None
             q, v = self.buffer.step(now, self.q, self.v, feedback)
@@ -191,17 +166,7 @@ class DualControl:
         if (self.mode == 'ALIGNING' and self.source == 'aligning' and not self.v.any()
                 and now - self.entered < self.d.align_timeout_s * 1e9
                 and max(abs(leader[:6] - measured[:6])) <= self.d.align_tolerance_rad):
-            if self.d.wait_for_leader_motion and not self._skip_armed:
-                self.mode = 'ARMED'
-                self.entered = now
-                self.armed_anchor = leader.copy()
-                self.armed_moved_since = None
-                self.leader_target = np.clip(leader, self.limits.lower, self.limits.upper)
-            else:
-                self.mode = 'HUMAN'
-                self._skip_armed = False
-        elif self.mode == 'ARMED':
-            self.check_armed_motion(now, leader)
+            self.mode = 'HUMAN'
         if self.mode == 'HUMAN':
             if self.mit_teleop:
                 q = self.follower_mit_step(leader, leader_vel, measured, dry_run)
@@ -217,7 +182,7 @@ class DualControl:
             if self.diverged_since is not None and now - self.diverged_since >= self.d.divergence_time_s * 1e9:
                 self.change('HOLD', now, 'divergence')
             source = 'human'
-        if self.mode in ('ALIGNING', 'ARMED', 'HANDING_BACK', 'HOLD', 'HOMING'):
+        if self.mode in ('ALIGNING', 'HANDING_BACK', 'HOLD', 'HOMING'):
             if self._was_mit_human:
                 self._rebase_from_mit(feedback, follower_vel)
             q, v = (self.q, self.v) if self.mode == 'HOMING' else self.brake()
@@ -270,19 +235,6 @@ class DualControl:
             torque = follower_gripper_torque if self.mode == 'HUMAN' and self.mit_teleop else None
             backend.send_gravity_comp(v, follower_gripper_torque=torque)
             self.leader_target = q.copy()
-            return
-        if self.mode == 'ARMED':
-            scale = self.d.armed_kp_scale
-            if scale <= 0:
-                backend.send_gravity_comp(v, follower_gripper_torque=None)
-                return
-            if self.armed_anchor is not None:
-                self.leader_target = np.clip(self.armed_anchor, self.limits.lower, self.limits.upper)
-            kp = [k * scale for k in self.d.shadow_kp]
-            kd = [k * scale for k in self.d.shadow_kd]
-            backend.send_impedance(self.leader_target, kp, kd, None,
-                                   gripper_kp=self.d.gripper_shadow_kp * scale,
-                                   gripper_kd=self.d.gripper_shadow_kd * scale)
             return
         if self.mode == 'HOMING':
             _, v_l = self._homing_speeds(home_follower, getattr(backend, 'active', True))
@@ -368,21 +320,13 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                         ctrl.v = np.zeros(6)
                         if resume_mode == 'POLICY':
                             ctrl.change('POLICY', now)
-                        elif resume_mode in ('HUMAN', 'ALIGNING', 'ARMED'):
+                        elif resume_mode in ('HUMAN', 'ALIGNING'):
                             ctrl.change('ALIGNING', now)
                         elif resume_mode == 'HANDING_BACK':
                             ctrl.change('HANDING_BACK', now)
                     feedback_paused, resume_mode = False, None
                 if sample is not None and measured is not None and (ctrl.q is not None or index == 0):
                     lq, lv = sample
-                    if index != 0 and ctrl.mode == 'ARMED' and transition is None and not deferred:
-                        if ctrl.check_armed_motion(now, lq):
-                            mit_human = ctrl.mit_teleop and transition is None
-                            mit_interp = None
-                            if mit_human and not mit_active:
-                                hardware_call = True
-                                measured = follower.feedback(ctrl.q)
-                                hardware_call = False
                     if index == 0:
                         if deferred:
                             op, ident, args = deferred

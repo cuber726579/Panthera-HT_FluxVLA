@@ -50,7 +50,7 @@ class KeyboardTrigger(InputTrigger):
         if self.saved is not None and select.select([self.stream], [], [], 0)[0]:
             key = os.read(self.stream.fileno(), 1).decode(errors='ignore')
             if key == self.key:
-                return 'handback' if mode in ('HUMAN', 'ALIGNING', 'ARMED') else 'takeover'
+                return 'handback' if mode in ('HUMAN', 'ALIGNING') else 'takeover'
             return LABELS.get(key)
 
 
@@ -82,7 +82,7 @@ class EvdevTrigger(InputTrigger):
             if self.config.trigger_mode == 'hold':
                 return 'takeover' if down else 'handback'
             if down:
-                return 'handback' if mode in ('HUMAN', 'ALIGNING', 'ARMED') else 'takeover'
+                return 'handback' if mode in ('HUMAN', 'ALIGNING') else 'takeover'
 
     def close(self):
         self.pending.clear()

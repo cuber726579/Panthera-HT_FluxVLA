@@ -33,12 +33,18 @@ def _batched_cuda_tensor(value: Any) -> torch.Tensor:
     return tensor.unsqueeze(0)
 
 
+def _batched_device_tensor(value: Any, device: Union[str, torch.device],
+                           dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+    return torch.as_tensor(value, device=device, dtype=dtype).unsqueeze(0)
+
+
 def _add_tensor_fields(batch: Dict[str, Any], data: Dict[str, Any],
-                       keys: List[str]) -> None:
+                       keys: List[str], device: Optional[Union[str, torch.device]] = None) -> None:
     for key in keys:
         if key in batch or key not in data or data[key] is None:
             continue
-        batch[key] = _batched_cuda_tensor(data[key])
+        batch[key] = (_batched_cuda_tensor(data[key]) if device is None else
+                      _batched_device_tensor(data[key], device))
 
 
 @DATASETS.register_module()
@@ -622,6 +628,7 @@ class PrivateInferenceDataset:
         inject_model_path (bool): Whether to add model_path to transform
             configs that do not define it. Disable this for pipelines whose
             transforms use explicit component paths. Defaults to True.
+        output_device (str): Device for the batched tensors. Defaults to 'cuda'.
     """
 
     def __init__(self,
@@ -636,7 +643,8 @@ class PrivateInferenceDataset:
                  embodiment_id: int = None,
                  extra_tensor_keys: Optional[List[str]] = None,
                  statistic_name: str = 'private',
-                 inject_model_path: bool = True) -> None:
+                 inject_model_path: bool = True,
+                 output_device: str = 'cuda') -> None:
         from fluxvla.engines import build_transform_from_cfg
         self.statistic_name = str(statistic_name)
         self.transforms = list()
@@ -657,19 +665,103 @@ class PrivateInferenceDataset:
         self.use_quantiles = use_quantiles
         self.embodiment_id = embodiment_id
         self.extra_tensor_keys = extra_tensor_keys or []
+        self.output_device = output_device
         self.last_raw_state: Optional[np.ndarray] = None
+        self._image_uploads = {}
+        self._raw_image_uploads = {}
+        self._prefer_nhwc_bf16 = False
+        self._img_masks = {}
+
+    def _upload_normalized_images(self, images: np.ndarray, device: torch.device) -> torch.Tensor:
+        from fluxvla.transforms.transform_images import _UINT8_SIMPLE_NORM_LUT
+
+        height, width = images.shape[-2:]
+        flat = images.reshape(-1, 3, height, width).reshape(-1, height, width)
+        stream = torch.cuda.current_stream(device)
+        # Take the slot while writing it so overlapping callers cannot overwrite it.
+        slot = self._image_uploads.pop(stream, None)
+        if slot is None:
+            pinned = None
+            copied = torch.cuda.Event()
+            lut = torch.from_numpy(_UINT8_SIMPLE_NORM_LUT).to(device=stream.device)
+        else:
+            pinned, copied, lut = slot
+            # The host can reuse the bytes as soon as the preceding DMA finishes.
+            copied.synchronize()
+        if pinned is None or pinned.shape != flat.shape:
+            pinned = torch.empty(flat.shape, dtype=torch.uint8, device='cpu', pin_memory=True)
+        np.copyto(pinned.numpy(), flat)
+        pixels = pinned.to(device=stream.device, non_blocking=True)
+        copied.record(stream)
+        self._image_uploads[stream] = (pinned, copied, lut)
+        return lut[pixels.long()].unsqueeze(0)
+
+    def _can_resize_on_gpu(self, frames):
+        from fluxvla.transforms.normalize import NormalizeStatesAndActions, PadStatesAndActions
+        from fluxvla.transforms.prompters import PreparePromptWithState
+        from fluxvla.transforms.transform_images import ResizeImagesWithPad, SimpleNormalizeImages
+        from fluxvla.transforms.transform_prompts import ProcessPrompts
+
+        if len(self.transforms) < 2:
+            return False
+        resize, norm = self.transforms[-2:]
+        return (type(resize) is ResizeImagesWithPad and resize.backend == 'pil'
+                and type(norm) is SimpleNormalizeImages and norm.key == 'images'
+                and norm.output_type == 'numpy' and not norm.preserve_leading_dims
+                and all(type(t) in (NormalizeStatesAndActions, PreparePromptWithState,
+                                    ProcessPrompts, PadStatesAndActions)
+                        and all(getattr(t, key, None) != 'images' for key in
+                                ('task_key', 'state_key', 'action_key', 'action_pad_mask_key'))
+                        for t in self.transforms[:-2])
+                and bool(frames) and all(isinstance(f, np.ndarray) and f.dtype == np.uint8
+                                         and f.ndim == 3 and f.shape[2] == 3
+                                         and f.shape == frames[0].shape for f in frames))
+
+    def _upload_pil_images(self, frames, device, resize):
+        from fluxvla.transforms.transform_images import gpu_pil_resize_pad_normalize
+
+        stream = torch.cuda.current_stream(device)
+        slot = self._raw_image_uploads.pop(stream, None)
+        if slot is None:
+            pinned, copied, workspace = None, torch.cuda.Event(), {}
+        else:
+            pinned, copied, workspace = slot
+            copied.synchronize()
+        shape = (len(frames), *frames[0].shape)
+        if pinned is None or pinned.shape != shape:
+            pinned = torch.empty(shape, dtype=torch.uint8, device='cpu', pin_memory=True)
+        for dst, frame in zip(pinned.numpy(), frames):
+            np.copyto(dst, frame)
+        raw = pinned.to(device=stream.device, non_blocking=True)
+        copied.record(stream)
+        images = gpu_pil_resize_pad_normalize(
+            raw, resize.height, resize.width, workspace=workspace,
+            out_format='nhwc_bf16' if self._prefer_nhwc_bf16 else 'nchw_fp32')
+        self._raw_image_uploads[stream] = pinned, copied, workspace
+        return images
+
+    def _get_img_masks(self, device: torch.device) -> torch.Tensor:
+        count = len(self.img_keys)
+        masks = self._img_masks.get((device, count))
+        if masks is None:
+            # Publish a fully initialized constant for use on any inference stream.
+            with torch.inference_mode(False):
+                masks = torch.ones((1, count), dtype=torch.bool, device='cpu').to(device=device)
+            self._img_masks[device, count] = masks
+        return masks
 
     def __call__(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Process the observation for evaluation."""
+        from fluxvla.transforms.transform_images import SimpleNormalizeImages
+
         self.last_raw_state = np.asarray(data['qpos'], dtype=np.float32).copy()
-        imgs = list()
+        frames = []
         for img_key in self.img_keys:
             if img_key not in data:
                 raise KeyError(
                     'Image key {!r} not found in inputs!'.format(img_key))
-            imgs.append(data[img_key].transpose(2, 0, 1))  # HWC to CHW
+            frames.append(data[img_key])
         inputs = dict(
-            images=imgs,
             task_description=data.get('task_description',
                                       'No task description provided'),
             stats=self.norm_stats[self.statistic_name],
@@ -677,23 +769,48 @@ class PrivateInferenceDataset:
         if self.embodiment_id is not None:
             inputs['embodiment_ids'] = np.array(
                 self.embodiment_id, dtype=np.int32)
-        for transform in self.transforms:
-            inputs = transform(inputs)
-
+        device = torch.device(self.output_device)
+        if device.type == 'cuda' and not torch.cuda.is_available():
+            device = torch.device('cpu')
+        cuda_ready = device.type == 'cuda' and torch.cuda.is_initialized()
+        image_key = 'images'
+        if cuda_ready and self._can_resize_on_gpu(frames):
+            images = self._upload_pil_images(frames, device, self.transforms[-2])
+            if self._prefer_nhwc_bf16:
+                image_key = '_images_nhwc_bf16'
+            for transform in self.transforms[:-2]:
+                inputs = transform(inputs)
+        else:
+            inputs['images'] = [frame.transpose(2, 0, 1) for frame in frames]
+            for transform in self.transforms[:-1]:
+                inputs = transform(inputs)
+            final = self.transforms[-1] if self.transforms else None
+            source = inputs.get('images')
+            if (cuda_ready and type(final) is SimpleNormalizeImages
+                    and final.key == 'images' and final.output_type == 'numpy'
+                    and not final.preserve_leading_dims and isinstance(source, np.ndarray)
+                    and source.dtype == np.uint8):
+                images = self._upload_normalized_images(source, device)
+            else:
+                if final is not None:
+                    inputs = final(inputs)
+                images = _batched_device_tensor(inputs['images'], device)
+        prompt_len = int(np.asarray(inputs['lang_masks']).sum())
         batch = dict(
-            images=_batched_cuda_tensor(inputs['images']),
-            img_masks=torch.tensor([[True for _ in range(len(self.img_keys))]
-                                    ]).cuda(),  # noqa: E501
-            lang_tokens=_batched_cuda_tensor(inputs['lang_tokens']),
-            lang_masks=_batched_cuda_tensor(inputs['lang_masks']),
-            states=_batched_cuda_tensor(inputs['states']).float())
+            img_masks=self._get_img_masks(images.device),
+            lang_tokens=_batched_device_tensor(inputs['lang_tokens'], device),
+            lang_masks=_batched_device_tensor(inputs['lang_masks'], device),
+            states=_batched_device_tensor(inputs['states'], device,
+                                          dtype=torch.float32),
+            _prompt_len=prompt_len)
+        batch[image_key] = images
         if 'embodiment_ids' in inputs:
-            batch['embodiment_ids'] = _batched_cuda_tensor(
-                inputs['embodiment_ids']).int()
-        _add_tensor_fields(batch, inputs, self.extra_tensor_keys)
+            batch['embodiment_ids'] = _batched_device_tensor(
+                inputs['embodiment_ids'], device, dtype=torch.int32)
         if inputs.get('image_grid_thw', None) is not None:
-            batch['image_grid_thw'] = _batched_cuda_tensor(
-                inputs['image_grid_thw'])
+            batch['image_grid_thw'] = _batched_device_tensor(
+                inputs['image_grid_thw'], device)
+        _add_tensor_fields(batch, inputs, self.extra_tensor_keys, device=device)
         return batch
 
     def _normalize(self, normalized_states: np.ndarray, stats: Dict):

@@ -14,6 +14,7 @@ import yaml
 from deploy.panthera.config import DeployConfig
 from deploy.panthera.dual_control import DualControl
 from deploy.panthera.leader import JointLimits, SimulatedLeaderBackend
+from deploy.panthera.policy_client import _decode_array
 from deploy.panthera.robot import Health, RobotProcess, SimulatedBackend, preflight_dual
 from deploy.panthera.runner import run
 from deploy.panthera.trajectory import JointTrackingError
@@ -757,7 +758,7 @@ def test_dagger_open_gripper_on_start_and_home_preserves_closed_gripper(tmp_path
 
     episode_reqs = [obs for obs, _, seed in server.requests if seed != 0]
     assert episode_reqs
-    qpos = np.load(io.BytesIO(episode_reqs[0]['qpos']['data']), allow_pickle=False)
+    qpos = _decode_array(episode_reqs[0]['qpos'])
     assert qpos[6] == pytest.approx(1.0 if open_on_start else 0.0)
     counts = json.loads((tmp_path / 'follower.counts').read_text())
     if teleop_mode == 'mit_all':

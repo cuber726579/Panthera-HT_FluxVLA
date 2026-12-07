@@ -59,7 +59,7 @@ inference = dict(
                 max_len=200,
                 # sentencepiece tokenizer shipped with the checkpoint; needs
                 # <model_path>/tokenizer/tokenizer.model
-                model_path='checkpoints/pi05-lora-15000step',
+                model_path='checkpoints/openpi_panthera_15000',
                 tokenizer=dict(type='PaligemmaTokenizer')),
             dict(type='PadStatesAndActions', model_action_dim=32),
             # OpenPI `resize_with_pad`: keep the 4:3 aspect, center pad to

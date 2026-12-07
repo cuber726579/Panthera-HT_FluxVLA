@@ -11,6 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = ROOT / 'deploy/configs/openpi_panthera_15000_async.yaml'
+PI05_MODELS = ('PI05FlowMatching', 'PI05FlowMatchingInference', 'PI05FlowMatchingRTCInference')
 
 
 @dataclass
@@ -142,7 +143,7 @@ class DaggerConfig:
         for key in ('velocity_limits', 'acceleration_limits', 'max_torque'):
             if len(leader[key]) != 6 or not all(_matches(v, float) and v > 0 for v in leader[key]):
                 raise ValueError(f'Invalid leader SDK {key}')
-        if (not leader['gripper_installed'] or not leader['gripper_limits']['lower'] <=
+        if (not _has_gripper(leader, Path(self.leader_config)) or not leader['gripper_limits']['lower'] <=
                 self.gripper_spring_pos <= leader['gripper_limits']['upper']
                 or min(self.gripper_shadow_kp, self.gripper_shadow_kd,
                        self.gripper_spring_kp, self.gripper_spring_kd) < 0):
@@ -195,6 +196,7 @@ class TrajectoryConfig:
     rtc_decay_steps: int = 8
     rtc_guidance_weight: float = 5
     rtc_use_vjp: bool = False
+    prefill_interval: int = 1
 
 
 @dataclass
@@ -212,6 +214,13 @@ class PolicyEndpointConfig:
     param_dtype: str = 'checkpoint'
     moe_backend: str = ''
     denoise_steps: int = 10
+    kernel_backend: str = ''
+
+    def validate_kernel_backend(self):
+        if self.kernel_backend and (
+                self.model != 'PI05FlowMatchingRTCInference' or
+                self.kernel_backend not in ('cublas', 'triton_legacy', 'fp8', 'fp8_prefill', 'mxfp8', 'nvfp4')):
+            raise ValueError(f'Invalid kernel_backend {self.kernel_backend!r} for {self.model}')
 
 
 @dataclass
@@ -252,6 +261,7 @@ class DeployConfig:
         """Read model-host settings without requiring a locally installed robot SDK."""
         policy = cls._read(path, overrides, environ).policy
         _validate_types(policy)
+        policy.validate_kernel_backend()
         return policy
 
     @classmethod
@@ -265,6 +275,7 @@ class DeployConfig:
         env_keys = {'INFERENCE_MODE': 'trajectory.inference_mode', 'RTC_METHOD': 'trajectory.rtc_method',
                     'RTC_DELAY_STEPS': 'trajectory.rtc_delay_steps', 'RTC_USE_VJP': 'trajectory.rtc_use_vjp',
                     'POLICY_ENDPOINT': 'policy.endpoint', 'SDK_ROOT': 'robot.sdk_root'}
+        sdk_root_overridden = False
         for option in [*(f'{key}={env[name]}' for name, key in env_keys.items() if env.get(name)), *overrides]:
             key, sep, value = option.partition('=')
             group, _, name = key.partition('.')
@@ -278,6 +289,8 @@ class DeployConfig:
             if typ is bool and type(parsed) is int and parsed in (0, 1):
                 parsed = bool(parsed)
             data[group][name] = parsed
+            if key == 'robot.sdk_root':
+                sdk_root_overridden = True
 
         variables = {'ROOT': str(ROOT)}
         for group, key in [('robot', 'sdk_root'), ('robot', 'robot_config'), ('dagger', 'leader_config'), ('recorder', 'log_root'),
@@ -285,17 +298,21 @@ class DeployConfig:
             value = data[group][key]
             if value:
                 path = (ROOT / Path(Template(value).substitute(variables)).expanduser()).resolve()
-                data[group][key] = str(path)
                 if key == 'sdk_root':
+                    sibling_sdk = ROOT.parent / 'Panthera-HT_SDK'
+                    if not sdk_root_overridden and not path.exists() and sibling_sdk.exists():
+                        path = sibling_sdk.resolve()
                     variables['SDK_ROOT'] = str(path)
+                data[group][key] = str(path)
         return cls(**{k: t(**data[k]) for k, t in groups.items()})
 
     def validate(self):
         for section in vars(self).values():
             _validate_types(section)
         r, c, t, p, rec = self.robot, self.cameras, self.trajectory, self.policy, self.recorder
+        p.validate_kernel_backend()
         sdk = yaml.safe_load(Path(r.robot_config).read_text())['robot']
-        if not sdk['gripper_installed']:
+        if not _has_gripper(sdk, Path(r.robot_config)):
             raise ValueError('Panthera policy requires a gripper')
         for key in ['max_torque', 'velocity_limits', 'acceleration_limits']:
             if len(sdk[key]) != 6 or not all(_matches(x, float) and x > 0 for x in sdk[key]):
@@ -338,6 +355,14 @@ class DeployConfig:
                 or min(r.mit_gripper_kp, r.mit_gripper_kd) < 0
                 or any(v > m for v, m in zip(r.mit_gravity_torque_limit, sdk['max_torque']))):
             raise ValueError('Invalid robot MIT gripper, friction or gravity torque parameter')
+        if p.model == 'PI05FlowMatchingRTCInference' and t.rtc_method == 'guidance':
+            raise ValueError('PI05FlowMatchingRTCInference only supports none or prefix RTC')
+        if t.prefill_interval < 1:
+            raise ValueError('prefill_interval must be at least 1')
+        if t.prefill_interval > 1 and (p.model != 'PI05FlowMatchingRTCInference' or t.inference_mode != 'async'):
+            raise ValueError('prefill_interval > 1 requires async PI05FlowMatchingRTCInference')
+        if p.model == 'PI05FlowMatchingInference' and t.rtc_method != 'none':
+            raise ValueError('PI05FlowMatchingInference does not support RTC conditioning')
         if (t.inference_mode not in ('sync', 'async') or t.rtc_method not in ('none', 'prefix', 'guidance')
                 or t.inference_mode == 'sync' and t.rtc_method != 'none'
                 or t.rtc_use_vjp and t.rtc_method != 'guidance'
@@ -352,12 +377,28 @@ class DeployConfig:
         if not (endpoint.scheme == 'ipc' and endpoint.path or
                 endpoint.scheme == 'tcp' and endpoint.hostname and endpoint.port):
             raise ValueError('Expected a TCP or IPC policy endpoint')
-        if (p.model == 'PI05FlowMatching' and (p.param_dtype not in ('checkpoint', 'fp32') or p.moe_backend)
+        if (p.model in PI05_MODELS and (p.param_dtype not in ('checkpoint', 'fp32') or p.moe_backend)
                 or p.model == 'LingBotVLAV2' and (p.param_dtype not in ('bf16', 'fp32') or p.denoise_steps != 10
                                                    or p.moe_backend not in ('', 'torch', 'triton', 'triton_ordered'))):
             raise ValueError('Invalid precision, denoise steps or MoE backend for the model')
         if not (p.model and p.checkpoint and self.session.instruction.strip()):
             raise ValueError('Model, checkpoint and instruction are required')
+
+
+def _has_gripper(sdk, robot_config):
+    if 'gripper_installed' in sdk:
+        return sdk['gripper_installed']
+    # The legacy SDK assigns the last configured motor to the gripper.
+    if not sdk.get('param_file') or not sdk.get('gripper_limits'):
+        return False
+    motors = yaml.safe_load((robot_config.parent / sdk['param_file']).read_text())['robot']
+    boards = motors['CANboard'].values()
+    if (len(boards) != motors['CANboard_num'] or
+            any(len(board['CANport']) != board['CANport_num'] for board in boards)):
+        return False
+    ports = [port for board in boards for port in board['CANport'].values()]
+    return (all(port['motor_num'] == len(port['motor']) for port in ports)
+            and sum(port['motor_num'] for port in ports) == 7)
 
 
 def _validate_types(section):

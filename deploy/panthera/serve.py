@@ -5,7 +5,31 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-from .config import DEFAULT_CONFIG, ROOT, DeployConfig, PolicyEndpointConfig
+from .config import DEFAULT_CONFIG, PI05_MODELS, ROOT, DeployConfig, PolicyEndpointConfig
+
+
+def policy_overrides(policy: PolicyEndpointConfig) -> tuple[dict, dict[str, str]]:
+    """MMEngine config and environment overrides shared by serving and benchmarking."""
+    env = {}
+    options = {}
+    if policy.statistics:
+        env['PANTHERA_NORM_STATS'] = policy.statistics
+        options['inference.dataset.norm_stats'] = policy.statistics
+    if policy.tokenizer_root:
+        env['QWEN3VL_PATH'] = policy.tokenizer_root
+    if policy.moe_backend:
+        options['inference_model.moe_backend'] = policy.moe_backend
+    if policy.kernel_backend:
+        options['inference_model.kernel_backend'] = policy.kernel_backend
+    if policy.model in PI05_MODELS:
+        if policy.param_dtype == 'fp32':
+            options['inference.param_dtype'] = 'fp32'
+            options['inference.enable_model_dtype_cast'] = True
+        if policy.tokenizer_root:
+            options['inference.dataset.model_path'] = policy.tokenizer_root
+            options['inference.dataset.transforms.2.model_path'] = policy.tokenizer_root
+        options['inference_model.num_steps'] = policy.denoise_steps
+    return options, env
 
 
 def build_serve_command(policy: PolicyEndpointConfig, *, executable: str, device: str,
@@ -13,24 +37,7 @@ def build_serve_command(policy: PolicyEndpointConfig, *, executable: str, device
     """Build the FluxVLA arguments and environment overrides without side effects."""
     if not policy.model_config or not policy.checkpoint:
         raise ValueError('policy.model_config and policy.checkpoint are required')
-
-    env = {}
-    options = []
-    if policy.statistics:
-        env['PANTHERA_NORM_STATS'] = policy.statistics
-        options.append(f'inference.dataset.norm_stats={policy.statistics}')
-    if policy.tokenizer_root:
-        env['QWEN3VL_PATH'] = policy.tokenizer_root
-    if policy.moe_backend:
-        options.append(f'inference_model.moe_backend={policy.moe_backend}')
-    if policy.model == 'PI05FlowMatching':
-        if policy.param_dtype == 'fp32':
-            options.extend(['inference.param_dtype=fp32', 'inference.enable_model_dtype_cast=True'])
-        if policy.tokenizer_root:
-            options.extend([f'inference.dataset.model_path={policy.tokenizer_root}',
-                            f'inference.dataset.transforms.2.model_path={policy.tokenizer_root}'])
-        options.append(f'inference_model.num_steps={policy.denoise_steps}')
-
+    options, env = policy_overrides(policy)
     endpoint = urlsplit(policy.endpoint)
     if endpoint.scheme == 'ipc' and endpoint.path:
         host = policy.endpoint
@@ -43,7 +50,7 @@ def build_serve_command(policy: PolicyEndpointConfig, *, executable: str, device
                '--dataset-key', 'inference', '--device', device, '--dtype', policy.param_dtype,
                '--host', host, '--port', str(endpoint.port or 5555)]
     if options:
-        command.extend(['--cfg-options', *options])
+        command.extend(['--cfg-options', *(f'{key}={value}' for key, value in options.items())])
     return command, env
 
 

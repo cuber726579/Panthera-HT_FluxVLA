@@ -27,8 +27,10 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
     trajectory, session = config.trajectory, config.session
     mapping = JointMapping(config.robot)
     asynchronous = trajectory.inference_mode == 'async'
+    idle_sleep_s = min(.005, .25 / config.robot.control_hz)
     pending = None
     chunk = due = 0
+    prefill_age = 0
     last_recovery_ns = -1
     hold_reason = None
     last_mode = None
@@ -69,31 +71,39 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
                 if pending is not None:
                     client.cancel_pending()
                     pending = None
+                prefill_age = 0
                 time.sleep(.003)
                 continue
         if cursor >= session.max_steps:
             return
         cameras.health()
         if pending is not None:
-            reservation, start, request_id = pending
+            reservation, start, request_id, reuse_prefill = pending
+            poll_timeout_s = idle_sleep_s
+            if reservation.boundary_ns is not None:
+                rem_s = max(0.0, (reservation.boundary_ns - time.monotonic_ns()) * 1e-9)
+                poll_timeout_s = min(idle_sleep_s, rem_s)
             try:
-                reply = client.poll()
+                reply = client.poll(poll_timeout_s)
             except TimeoutError:
                 if trigger is not None:
                     robot.set_mode('policy_timeout')
                 recorder.event(event='prediction', chunk=chunk, request_id=request_id,
-                               accepted=False, discard_reason='policy_timeout')
+                               accepted=False, discard_reason='policy_timeout', reuse_prefill=reuse_prefill)
                 budget.observe(time.monotonic() - start)
+                prefill_age = 0
                 pending = None
                 due = cursor
                 chunk += 1
                 continue
-            if reply is None and reservation.boundary_ns is not None and time.monotonic_ns() > reservation.boundary_ns:
+            if (reply is None and reservation.boundary_ns is not None
+                    and time.monotonic_ns() >= reservation.boundary_ns):
                 # The remote REP worker may still be busy. Queue the recovery on a new socket.
                 client.cancel_pending()
+                prefill_age = 0
                 budget.observe(time.monotonic() - start)
                 recorder.event(event='prediction', chunk=chunk, request_id=request_id, accepted=False,
-                               prefix_len=reservation.prefix_len, discard_reason='deadline')
+                               prefix_len=reservation.prefix_len, discard_reason='deadline', reuse_prefill=reuse_prefill)
                 chunk += 1
                 last_recovery_ns = time.monotonic_ns()
                 pending = None
@@ -106,6 +116,7 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
                 elapsed = time.monotonic() - start
                 budget.observe(elapsed)
                 recorder.event(event='prediction', chunk=chunk, request_id=request_id, accepted=accepted,
+                               reuse_prefill=reuse_prefill,
                                prefix_len=reservation.prefix_len, origin_ns=reservation.origin_ns,
                                boundary_ns=reservation.boundary_ns, end_to_end_s=elapsed,
                                rtc_method=reply['rtc_method'], actions=reply['actions'].tolist())
@@ -113,7 +124,10 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
                 # A late result leaves the control loop braking. Request recovery immediately.
                 if not accepted:
                     due = cursor
+                    prefill_age = 0
                 pending = None
+                continue
+            if poll_timeout_s > 0:
                 continue
         elif remaining < session.max_steps - cursor:
             ready = (not remaining or asynchronous and
@@ -138,15 +152,18 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
                            task_description=session.instruction)
                 prefix = reservation.prefix_len
                 rtc = _rtc_request(trajectory, reservation.rtc_actions, prefix)
-                request_id = client.submit(obs, rtc=rtc, seed=session.seed + chunk)
+                reuse_prefill = (asynchronous and prefix > 0 and 0 < prefill_age < trajectory.prefill_interval)
+                prefill_age = prefill_age + 1 if reuse_prefill else 1
+                request_id = client.submit(obs, rtc=rtc, seed=session.seed + chunk, reuse_prefill=reuse_prefill)
                 recorder.observation(chunk, obs)
                 recorder.event(event='inference_request', chunk=chunk, request_id=request_id,
                                state=obs['qpos'].tolist(), cursor=cursor, frames=frames,
                                target_sdk=target.tolist(), measured_sdk=measured.tolist(),
-                               prefix_len=prefix, seed=session.seed + chunk)
-                pending = reservation, start, request_id
+                               prefix_len=prefix, seed=session.seed + chunk, reuse_prefill=reuse_prefill)
+                pending = reservation, start, request_id, reuse_prefill
                 due = cursor + budget.trigger_after(trajectory.execute_steps)
-        time.sleep(min(.005, .25 / config.robot.control_hz))
+                continue
+        time.sleep(idle_sleep_s)
 
 
 def _close_after_error(resource):
@@ -315,7 +332,7 @@ def run(mode, config, *, interactive=None, dry_run=False, trigger=None):
             dummy = {key: np.zeros((c.camera_height, c.camera_width, 3), np.uint8) for key in CAMERA_KEYS}
             dummy.update(qpos=np.zeros(7, np.float32), task_description=config.session.instruction)
             rtc = _rtc_request(t, np.tile(dummy['qpos'], (t.horizon, 1)), budget.steps())
-            samples = client.warmup(dummy, config.policy.warmup_runs, rtc=rtc)
+            samples = client.warmup(dummy, config.policy.warmup_runs, rtc=rtc, prefill_interval=t.prefill_interval)
             if client.action_horizon != t.horizon:
                 raise ValueError(f'Configured action horizon {t.horizon}, policy returned {client.action_horizon}')
             for sample in samples:

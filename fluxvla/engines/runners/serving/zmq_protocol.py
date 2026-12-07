@@ -10,6 +10,13 @@ import numpy as np
 PROTOCOL_VERSION = 1
 
 
+def inference_reuse_options(rtc, reuse_vision=False, reuse_prefill=False):
+    """Cache reuse is independent of the method and length of an RTC action prefix."""
+    config = rtc.get('config', {}) if rtc else {}
+    options = {'reuse_vision': reuse_vision, 'reuse_prefill': reuse_prefill}
+    return {key: True for key, requested in options.items() if requested or config.get(key)}
+
+
 def rtc_metadata(rtc):
     if not rtc or not rtc.get('prefix_len') or rtc.get('config', {}).get('method', 'none') == 'none':
         return dict(rtc_method='none', rtc_prefix_len=0)

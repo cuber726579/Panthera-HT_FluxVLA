@@ -69,11 +69,11 @@ trajectory:
   rtc_guidance_weight: 5.0
   rtc_use_vjp: false
 policy:
-  checkpoint: ${ROOT}/checkpoints/pi05-lora-15000step/model.safetensors
+  checkpoint: ${ROOT}/checkpoints/openpi_panthera_15000/model.safetensors
   policy_timeout_s: 30
   model_config: ${ROOT}/configs/pi05/pi05_paligemma_panthera_inference.py
   statistics: ${ROOT}/checkpoints/dataset_statistics.json
-  tokenizer_root: ${ROOT}/checkpoints/pi05-lora-15000step
+  tokenizer_root: ${ROOT}/checkpoints/openpi_panthera_15000
   param_dtype: checkpoint
   denoise_steps: 10
   endpoint: tcp://127.0.0.1:5555

@@ -537,3 +537,20 @@ def test_launcher_default_help_and_invalid_command(tmp_path, monkeypatch):
         assert expected in result.stdout
     result = subprocess.run([LAUNCHER, 'invalid'], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 2 and 'Usage:' in result.stderr and not result.stdout
+
+
+def test_camera_manual_option_overrides_and_validation():
+    cfg = DeployConfig.load(overrides=[
+        'cameras.head_exposure=160', 'cameras.head_gain=48', 'cameras.head_white_balance=6500',
+        'cameras.wrist_exposure=20000', 'cameras.wrist_gain=18', 'cameras.wrist_white_balance=5400',
+        'cameras.power_line_frequency=1',
+    ])
+    assert (cfg.cameras.head_exposure, cfg.cameras.head_gain, cfg.cameras.head_white_balance) == (160, 48, 6500)
+    assert (cfg.cameras.wrist_exposure, cfg.cameras.wrist_gain, cfg.cameras.wrist_white_balance) == (20000, 18, 5400)
+    assert cfg.cameras.power_line_frequency == 1
+    reset = DeployConfig.load(overrides=['cameras.head_exposure=null', 'cameras.wrist_white_balance=null'])
+    assert reset.cameras.head_exposure is None and reset.cameras.wrist_white_balance is None
+    for bad in ('cameras.head_exposure=0', 'cameras.wrist_gain=-1',
+                'cameras.head_white_balance=0', 'cameras.power_line_frequency=4'):
+        with pytest.raises(ValueError):
+            DeployConfig.load(overrides=[bad])

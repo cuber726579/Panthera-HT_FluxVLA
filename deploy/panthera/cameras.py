@@ -9,6 +9,61 @@ import numpy as np
 CAMERA_KEYS = ('cam_high', 'cam_left_wrist')
 
 
+def _color_sensor(rs, profile, key):
+    sensors = profile.get_device().query_sensors()
+    for sensor in sensors:
+        if any(sp.stream_type() == rs.stream.color for sp in sensor.get_active_streams()):
+            return sensor
+    for sensor in sensors:
+        if sensor.is_color_sensor():
+            return sensor
+    raise RuntimeError(f'No active color sensor found for {key}')
+
+
+def _set_sensor_option(sensor, option, value, key, label):
+    try:
+        sensor.set_option(option, value)
+    except Exception as exc:
+        detail = ''
+        try:
+            opt_range = sensor.get_option_range(option)
+            detail = (f' (supported range: min={opt_range.min}, max={opt_range.max}, '
+                      f'step={opt_range.step}, default={opt_range.default})')
+        except Exception:
+            pass
+        raise ValueError(f'{key}: failed to set {label}={value}{detail}: {exc}') from exc
+
+
+def _configure_color_sensor(rs, profile, key, *, exposure, gain, white_balance, power_line_frequency):
+    if all(v is None for v in (exposure, gain, white_balance, power_line_frequency)):
+        return
+    sensor = _color_sensor(rs, profile, key)
+    requested = (
+        (rs.option.power_line_frequency, power_line_frequency, 'power_line_frequency'),
+        (rs.option.exposure, exposure, 'exposure'),
+        (rs.option.gain, gain, 'gain'),
+        (rs.option.white_balance, white_balance, 'white_balance'),
+    )
+    unsupported = [label for opt, val, label in requested if val is not None and not sensor.supports(opt)]
+    if unsupported:
+        raise ValueError(f'{key}: color sensor does not support options: {unsupported}')
+    if power_line_frequency is not None:
+        _set_sensor_option(sensor, rs.option.power_line_frequency, power_line_frequency, key, 'power_line_frequency')
+    if exposure is not None or gain is not None:
+        if sensor.supports(rs.option.enable_auto_exposure):
+            _set_sensor_option(sensor, rs.option.enable_auto_exposure, 0, key, 'enable_auto_exposure')
+        if exposure is not None:
+            _set_sensor_option(sensor, rs.option.exposure, exposure, key, 'exposure')
+        if gain is not None:
+            _set_sensor_option(sensor, rs.option.gain, gain, key, 'gain')
+    if white_balance is not None:
+        if sensor.supports(rs.option.enable_auto_white_balance):
+            _set_sensor_option(sensor, rs.option.enable_auto_white_balance, 0, key, 'enable_auto_white_balance')
+        _set_sensor_option(sensor, rs.option.white_balance, white_balance, key, 'white_balance')
+    logging.info('%s manual color options applied: exposure=%s gain=%s white_balance=%s power_line_frequency=%s',
+                 key, exposure, gain, white_balance, power_line_frequency)
+
+
 class Cameras:
     def __init__(self, config, on_frame=None):
         self.config, self.on_frame = config, on_frame
@@ -22,15 +77,25 @@ class Cameras:
             self._thread(self._dispatch)
             if not config.simulated:
                 import pyrealsense2 as rs
-            for key, serial in zip(CAMERA_KEYS, (config.head_serial, config.wrist_serial)):
+            camera_specs = (
+                ('cam_high', config.head_serial, config.head_exposure, config.head_gain, config.head_white_balance),
+                ('cam_left_wrist', config.wrist_serial, config.wrist_exposure, config.wrist_gain,
+                 config.wrist_white_balance),
+            )
+            for key, serial, exposure, gain, white_balance in camera_specs:
                 pipeline = None
                 if not config.simulated:
                     pipeline, settings = rs.pipeline(), rs.config()
                     settings.enable_device(serial)
                     settings.enable_stream(rs.stream.color, config.camera_width, config.camera_height,
                                            rs.format.rgb8, config.camera_fps)
-                    pipeline.start(settings)
+                    profile = pipeline.start(settings)
                     self.pipelines.append(pipeline)
+                    _configure_color_sensor(
+                        rs, profile, key,
+                        exposure=exposure, gain=gain, white_balance=white_balance,
+                        power_line_frequency=config.power_line_frequency,
+                    )
                 self._thread(self._capture, key, serial, pipeline)
             deadline = time.monotonic() + config.camera_timeout_ms / 1000 + 2*config.camera_warmup_frames/config.camera_fps
             with self.condition:

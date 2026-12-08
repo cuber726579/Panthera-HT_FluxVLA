@@ -181,6 +181,13 @@ class CameraConfig:
     camera_warmup_frames: int = 15
     max_skew_s: float = .08
     max_age_s: float = .25
+    head_exposure: int | None = None
+    head_gain: int | None = None
+    head_white_balance: int | None = None
+    wrist_exposure: int | None = None
+    wrist_gain: int | None = None
+    wrist_white_balance: int | None = None
+    power_line_frequency: int | None = None
     simulated: bool = False
 
 
@@ -333,6 +340,13 @@ class DeployConfig:
             raise ValueError('Invalid joint calibration')
         if not c.head_serial or not c.wrist_serial or c.head_serial == c.wrist_serial:
             raise ValueError('Two distinct camera serial numbers are required')
+        if any(v is not None and v <= 0 for v in (c.head_exposure, c.wrist_exposure,
+                                                  c.head_white_balance, c.wrist_white_balance)):
+            raise ValueError('Manual camera exposure and white balance must be positive')
+        if any(v is not None and v < 0 for v in (c.head_gain, c.wrist_gain)):
+            raise ValueError('Manual camera gain must be nonnegative')
+        if c.power_line_frequency is not None and c.power_line_frequency not in (0, 1, 2, 3):
+            raise ValueError('Invalid cameras.power_line_frequency (expected 0, 1, 2 or 3)')
         positive = [r.control_hz, r.motor_timeout_ms, r.feedback_timeout_s, r.return_zero_velocity,
                     r.return_zero_timeout_s, r.return_zero_tolerance, r.command_velocity, r.command_acceleration,
                     r.max_joint_step, r.max_target_jump, r.max_tracking_error, r.max_gripper_step,

@@ -228,13 +228,55 @@ class FakeFrame:
         return np.tile(np.array([self.number % 256, 17, 33], dtype=np.uint8), (6, 8, 1))
 
 
-class FakeRealSense:
-    stream = SimpleNamespace(color=1)
-    format = SimpleNamespace(rgb8=1)
+class FakeSensor:
+    def __init__(self, name, *, active_streams=(), is_color=False, supported=None, ranges=None):
+        self.name = name
+        self._active_streams = active_streams
+        self._is_color = is_color
+        self._supported = set(supported) if supported is not None else {
+            'enable_auto_exposure', 'exposure', 'gain',
+            'enable_auto_white_balance', 'white_balance', 'power_line_frequency',
+        }
+        self._ranges = ranges or {}
+        self.calls = []
 
-    def __init__(self, fail_start=None, gap=False):
+    def get_active_streams(self):
+        return [SimpleNamespace(stream_type=lambda s=s: s) for s in self._active_streams]
+
+    def is_color_sensor(self):
+        return self._is_color
+
+    def supports(self, option):
+        return option in self._supported
+
+    def get_option_range(self, option):
+        lo, hi = self._ranges.get(option, (0, 100000))
+        return SimpleNamespace(min=lo, max=hi, step=1, default=lo)
+
+    def set_option(self, option, value):
+        lo, hi = self._ranges.get(option, (0, 100000))
+        if not lo <= value <= hi:
+            raise RuntimeError(f'out of range {value}')
+        self.calls.append((option, value))
+
+
+class FakeRealSense:
+    stream = SimpleNamespace(color=1, depth=2)
+    format = SimpleNamespace(rgb8=1)
+    option = SimpleNamespace(
+        enable_auto_exposure='enable_auto_exposure',
+        exposure='exposure',
+        gain='gain',
+        enable_auto_white_balance='enable_auto_white_balance',
+        white_balance='white_balance',
+        power_line_frequency='power_line_frequency',
+    )
+
+    def __init__(self, fail_start=None, gap=False, sensors_by_serial=None):
         self.pipelines = []
+        self.sensors = {}
         self.fail_start, self.gap = fail_start, gap
+        self._sensors_by_serial = sensors_by_serial or {}
 
     def config(self):
         config = SimpleNamespace(serial=None, enable_stream=lambda *a: None)
@@ -253,6 +295,11 @@ class FakeRealSense:
                 if config.serial == sdk.fail_start:
                     raise RuntimeError('injected camera start failure')
                 self.started = True
+                sensors = sdk._sensors_by_serial.get(config.serial)
+                if sensors is None:
+                    sensors = [FakeSensor('RGB Camera', active_streams=(sdk.stream.color,), is_color=True)]
+                sdk.sensors[config.serial] = sensors
+                return SimpleNamespace(get_device=lambda: SimpleNamespace(query_sensors=lambda: sensors))
 
             def wait_for_frames(self, timeout):
                 if self.stopped.wait(0.005):
@@ -271,6 +318,50 @@ class FakeRealSense:
         pipeline = Pipeline()
         self.pipelines.append(pipeline)
         return pipeline
+
+
+def test_camera_manual_options_support_d435i_and_d405_and_cleanup_on_error():
+    cfg = replace(
+        DeployConfig.load().cameras,
+        camera_warmup_frames=2,
+        head_exposure=160, head_gain=48, head_white_balance=6500,
+        wrist_exposure=20000, wrist_gain=18, wrist_white_balance=5400,
+        power_line_frequency=1,
+    )
+    head_depth = FakeSensor('Stereo Module', active_streams=(), is_color=False)
+    head_rgb = FakeSensor('RGB Camera', active_streams=(FakeRealSense.stream.color,), is_color=True,
+                          ranges={'exposure': (1, 10000), 'gain': (0, 128), 'white_balance': (2800, 6500)})
+    wrist_stereo = FakeSensor('Stereo Module', active_streams=(FakeRealSense.stream.color,), is_color=False,
+                              ranges={'exposure': (1, 165000), 'gain': (16, 248), 'white_balance': (2800, 6500)})
+    rs = FakeRealSense(sensors_by_serial={
+        cfg.head_serial: [head_depth, head_rgb],
+        cfg.wrist_serial: [wrist_stereo],
+    })
+    with patch.dict(sys.modules, pyrealsense2=rs):
+        cameras = Cameras(cfg)
+        cameras.close()
+    assert head_depth.calls == []
+    assert head_rgb.calls == [
+        ('power_line_frequency', 1),
+        ('enable_auto_exposure', 0), ('exposure', 160), ('gain', 48),
+        ('enable_auto_white_balance', 0), ('white_balance', 6500),
+    ]
+    assert wrist_stereo.calls == [
+        ('power_line_frequency', 1),
+        ('enable_auto_exposure', 0), ('exposure', 20000), ('gain', 18),
+        ('enable_auto_white_balance', 0), ('white_balance', 5400),
+    ]
+
+    # Out-of-range option raises actionable ValueError and cleans up already-started pipelines.
+    bad_cfg = replace(cfg, wrist_gain=5)
+    rs_bad = FakeRealSense(sensors_by_serial={
+        cfg.head_serial: [FakeSensor('RGB Camera', active_streams=(FakeRealSense.stream.color,), is_color=True)],
+        cfg.wrist_serial: [FakeSensor('Stereo Module', active_streams=(FakeRealSense.stream.color,),
+                                      ranges={'gain': (16, 248)})],
+    })
+    with patch.dict(sys.modules, pyrealsense2=rs_bad), pytest.raises(ValueError, match=r'min=16, max=248'):
+        Cameras(bad_cfg)
+    assert all(p.stop_calls == 1 for p in rs_bad.pipelines)
 
 
 def test_hardware_frame_numbers_and_partial_camera_start():

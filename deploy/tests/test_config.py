@@ -101,7 +101,10 @@ def test_accelerated_pi05_precision_and_backend(model, option):
                                   'robot.feedback_timeout_s=1', 'robot.control_hz=true',
                                   'cameras.wrist_serial=153122074552', 'session.bogus=1',
                                   'trajectory.inference_mode=sync', 'trajectory.rtc_delay_steps=50',
-                                  'policy.warmup_runs=0'])
+                                  'policy.warmup_runs=0', 'robot.control_mode=mit',
+                                  'robot.servo_hz=100', 'robot.mit_kp=[-1,1,1,1,1,1]',
+                                  'robot.mit_gravity_torque_limit=[99,1,1,1,1,1]',
+                                  'robot.mit_friction_vel_threshold=0'])
 def test_invalid_config(bad):
     with pytest.raises(ValueError):
         DeployConfig.load(overrides=[bad])
@@ -117,10 +120,10 @@ def test_no_torch_cuda_or_model_imports():
                 _check_imports(Path(directory) / filename)
     subprocess.run([sys.executable, '-c', """
 import sys
-for name in ('torch','triton','cuda','cupy','fluxvla'):
+for name in ('torch','triton','cuda','cupy','fluxvla','evdev','Panthera_lib'):
     sys.modules[name] = None
-from deploy.panthera import serve, config, trajectory, robot, cameras, recorder, policy_client, runner
-from deploy.tools import replay_action_smoothing
+from deploy.panthera import serve, config, trajectory, robot, cameras, recorder, policy_client, runner, leader, trigger, dual_control
+from deploy.tools import replay_action_smoothing, export_dagger_dataset, bench_dual_arm
 """], check=True)
 
 
@@ -160,7 +163,7 @@ def test_server_launcher_cli(tmp_path, monkeypatch, named):
             '--set', 'policy.tokenizer_root=/data/tokenizer'] if named else [profile.name]
     launcher = [LAUNCHER, 'serve'] if named else [sys.executable, '-m', 'deploy.panthera.serve']
     result = subprocess.run([*launcher, *args], cwd=tmp_path, check=True, capture_output=True, text=True)
-    cmd, tokenizer, stats = json.loads(result.stdout)
+    cmd, tokenizer, stats = json.loads(result.stdout.strip().splitlines()[-1])
     assert cmd[:3] == [sys.executable, '-m', 'fluxvla.engines.runners.serving.serve']
     assert cmd[cmd.index('--device')+1] == ('cuda:2' if named else 'cuda:0')
     assert cmd[cmd.index('--port')+1] == ('8000' if named else '7777')

@@ -1,0 +1,80 @@
+robot:
+  sdk_root: ~/project/Panthera-HT_SDK
+  robot_config: ${SDK_ROOT}/panthera_python/robot_param/Follower.yaml
+  control_hz: 30
+  motor_timeout_ms: 500
+  feedback_timeout_s: 0.5
+  return_zero_velocity: 0.3
+  return_zero_timeout_s: 45
+  return_zero_tolerance: 0.03
+  command_velocity: 0.3
+  command_acceleration: 1.5
+  action_smoothing: acceleration
+  max_joint_step: 0.04
+  max_target_jump: 1.75
+  max_tracking_error: 0.35
+  max_gripper_step: 0.05
+  gripper_closed: 0.0
+  gripper_open: 1.6
+  gripper_torque: 0.5
+  gripper_velocity: 0.5
+  joint_signs:
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  - 1
+  joint_offsets:
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  - 0
+  max_torque:
+  - 21
+  - 36
+  - 36
+  - 21
+  - 10
+  - 10
+cameras:
+  head_serial: '153122074552'
+  wrist_serial: '260522273111'
+  camera_width: 640
+  camera_height: 480
+  camera_fps: 30
+  camera_timeout_ms: 1000
+  camera_warmup_frames: 15
+trajectory:
+  inference_mode: async
+  execute_steps: 15
+  rtc_method: prefix
+  rtc_delay_steps: 0
+  rtc_initial_delay_s: 0.25
+  rtc_margin_steps: 2
+  rtc_decay_steps: 8
+  rtc_guidance_weight: 5.0
+  rtc_use_vjp: false
+policy:
+  checkpoint: ${ROOT}/checkpoints/pillbottle_topdown_3gpu_bs36_20261201/10000/fluxvla/model.safetensors
+  policy_timeout_s: 30
+  model_config: ${ROOT}/configs/pi05/pi05_paligemma_panthera_inference.py
+  statistics: ${ROOT}/checkpoints/pillbottle_topdown_3gpu_bs36_20261201/10000/fluxvla/dataset_statistics.json
+  tokenizer_root: ${ROOT}/checkpoints/pillbottle_topdown_3gpu_bs36_20261201/10000/fluxvla
+  param_dtype: checkpoint
+  denoise_steps: 10
+  endpoint: tcp://127.0.0.1:5555
+  model: PI05FlowMatching
+recorder:
+  log_root: ${ROOT}/deploy/runs/pi05-topdown-10k
+  save_observations: true
+  recording_queue_size: 128
+  recording_video_crf: 23
+  recording_flush_timeout_s: 30
+session:
+  instruction: Pick the white cylindrical bottle up and set it onto the pad
+  state_source: previous-target
+  seed: 7
+  max_steps: 1000

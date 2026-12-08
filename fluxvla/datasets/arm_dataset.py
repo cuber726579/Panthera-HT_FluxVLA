@@ -153,18 +153,19 @@ class ARMDataset(SARMDataset):
             np.asarray(index, dtype=np.int64),
         }
 
-        if 'progress' not in sequence_rows[0]:
+        if self.training and 'progress' not in sequence_rows[0]:
             raise ValueError(
                 "ARMDataset requires dataset rows to contain 'progress'.")
-        progress_seq = np.asarray(
-            [float(row['progress']) for row in sequence_rows],
-            dtype=np.float32,
-        )
-        center_idx = self.n_obs_steps
-        output['progress'] = np.asarray(
-            progress_seq[center_idx], dtype=np.float32)
-        output['interval_targets'] = (
-            self._compute_interval_targets_from_progress(progress_seq))
+        if 'progress' in sequence_rows[0]:
+            progress_seq = np.asarray(
+                [float(row['progress']) for row in sequence_rows],
+                dtype=np.float32,
+            )
+            center_idx = self.n_obs_steps
+            output['progress'] = np.asarray(
+                progress_seq[center_idx], dtype=np.float32)
+            output['interval_targets'] = (
+                self._compute_interval_targets_from_progress(progress_seq))
 
         for transform in self.transforms:
             output = transform(output)

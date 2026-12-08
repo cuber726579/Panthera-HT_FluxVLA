@@ -36,6 +36,8 @@ def replay(run_dir, acceleration, mode, robot_config=None):
     if not commands or not predictions:
         raise ValueError(f'No replayable actions in {run_dir}')
     requests = {r['chunk']: r for r in rows if r['event'] == 'inference_request'}
+    if 'action_source' in commands[0]:
+        return replay_dual(commands, predictions, safety, mapping, args, mode, acceleration)
     modern = 'sent_sdk' in commands[0]
     if modern:
         for row in commands:
@@ -86,6 +88,8 @@ def replay(run_dir, acceleration, mode, robot_config=None):
         if 'requested' in command:
             np.testing.assert_allclose(action, command['requested'], atol=1e-12, rtol=0)
         q, v = buffer.step(now, q, v, q)
+        if 'requested_sdk' in command:
+            np.testing.assert_allclose(buffer.requested_sdk, command['requested_sdk'], atol=1e-12, rtol=0)
         sent.append(mapping.to_policy(q))
         velocities.append(v)
         raw.append(action)
@@ -122,6 +126,32 @@ def replay(run_dir, acceleration, mode, robot_config=None):
                   velocity_sdk=velocities, acceleration_sdk=accelerations,
                   initial_sdk=initial, boundary=boundary, control_hz=args.control_hz)
     return metrics, arrays, brake
+
+
+def replay_dual(commands, predictions, safety, mapping, args, mode, acceleration):
+    """Restart at each human/braking gap. RTC prefix points retain their original plan and index."""
+    sent, original, measured, requested, velocities = [], [], [], [], []
+    q = np.asarray(commands[0]['follower_measured_sdk'])
+    v = np.zeros(6)
+    for row in commands:
+        if row['action_source'] != 'policy':
+            q, v = np.asarray(row['applied_sdk']), np.asarray(row['velocity_sdk'])
+            continue
+        pred = predictions[row['policy_plan_version'] - 1]
+        action = pred['actions'][row['policy_action_index']]
+        raw = mapping.to_sdk(action)
+        np.testing.assert_allclose(raw, row['policy_requested_sdk'], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(raw, row['action_sdk'], atol=1e-12, rtol=0)
+        q, v = safety.project(raw, q, v)
+        sent.append(mapping.to_policy(q))
+        original.append(mapping.to_policy(row['applied_sdk']))
+        measured.append(mapping.to_policy(row['follower_measured_sdk']))
+        requested.append(action)
+        velocities.append(v)
+    arrays = dict(sent=sent, original=original, measured=measured, requested=requested, velocity_sdk=velocities)
+    metrics = dict(mode=mode, acceleration_limit=acceleration, commands=len(sent),
+                   installed_predictions=len(predictions), checked_requested=len(requested))
+    return metrics, arrays, []
 
 
 def main():

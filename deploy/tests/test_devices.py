@@ -14,7 +14,7 @@ import pytest
 from deploy.panthera.cameras import CAMERA_KEYS, Cameras
 from deploy.panthera.config import DeployConfig
 from deploy.panthera.recorder import Recorder
-from deploy.panthera.robot import Health, RobotProcess, SDKBackend, SimulatedBackend, preflight
+from deploy.panthera.robot import Health, RobotProcess, FollowerDriver, SimulatedBackend, preflight
 
 
 class TracedBackend(SimulatedBackend):
@@ -24,10 +24,15 @@ class TracedBackend(SimulatedBackend):
         self.path = Path(os.environ['SIM_TRACE'])
         self.q = self.initial.copy()
         self.commands = []
+        self.mit_commands = []
 
     def send(self, target, velocity, homing):
         self.q = target.copy()
         self.commands.append((float(target[0]), float(velocity[0]), homing))
+
+    def send_mit(self, target7, vel7, params):
+        self.q = target7.copy()
+        self.mit_commands.append((float(target7[0]), float(vel7[0]), list(params.follower_teleop_kp), float(vel7[6])))
 
     def feedback(self, q):
         if self.path.with_suffix('.fault').exists():
@@ -35,7 +40,8 @@ class TracedBackend(SimulatedBackend):
         return super().feedback(q)
 
     def stop(self):
-        self.path.write_text(json.dumps(dict(q=self.q.tolist(), pid=os.getpid(), commands=self.commands)))
+        self.path.write_text(json.dumps(dict(
+            q=self.q.tolist(), pid=os.getpid(), commands=self.commands, mit_commands=self.mit_commands)))
 
 
 def until(condition):
@@ -78,6 +84,53 @@ def test_spawn_shared_memory_home_and_fault(tmp_path, monkeypatch, fault):
     assert (max(abs(np.array(trace['q'][:6]))) > .001) == fault
 
 
+
+def test_single_arm_mit_all_and_pos_vel_modes(tmp_path, monkeypatch):
+    # 1. Verify default 180Hz mit_all uses send_mit with 6x linear sub-step interpolation and homes cleanly.
+    cfg = DeployConfig.load(overrides=['robot.simulated=true', 'robot.control_mode=mit_all', 'robot.servo_hz=180'])
+    mit_path = tmp_path / 'mit_trace.json'
+    monkeypatch.setenv('SIM_TRACE', str(mit_path))
+    robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
+    try:
+        robot.open_gripper()
+        assert robot.snapshot()['last_target'][6] == pytest.approx(cfg.robot.gripper_open)
+        res, _, _ = robot.reserve(0)
+        assert robot.submit(res, np.tile([.2]*6 + [.9], (50, 1)))
+        until(lambda: robot.snapshot()['cursor'] >= 6)
+        events = list(robot.drain_events())
+        robot.home()
+        st = robot.snapshot()
+        assert st['cursor'] == 0 and st['health'] == Health.READY
+        np.testing.assert_allclose(st['last_target'][:6], 0, atol=1e-9)
+    finally:
+        robot.close()
+    trace = json.loads(mit_path.read_text())
+    assert trace['commands'] == []
+    assert len(trace['mit_commands']) >= 6 * len(events)
+    assert all(kp == cfg.robot.mit_kp for _, _, kp, _ in trace['mit_commands'])
+    # Confirm mit_all supplies non-zero gripper velocity feedforward during gripper motion.
+    g_vels = [gv for _, _, _, gv in trace['mit_commands']]
+    assert any(gv > 1.0 for gv in g_vels) and any(gv < -1.0 for gv in g_vels)
+    # Confirm sub-steps include strictly intermediate targets during motion (not 30Hz stair-steps).
+    qs = [q0 for q0, _, _, _ in trace['mit_commands']]
+    deltas = [qs[i] - qs[i - 1] for i in range(1, len(qs)) if qs[i] > qs[i - 1] + 1e-6]
+    assert deltas and min(deltas) < 0.005
+    np.testing.assert_allclose(trace['q'][:6], 0, atol=1e-9)
+
+    # 2. Verify pos_vel backward compatibility still uses send() only.
+    cfg_pv = DeployConfig.load(overrides=['robot.simulated=true', 'robot.control_mode=pos_vel'])
+    pv_path = tmp_path / 'pv_trace.json'
+    monkeypatch.setenv('SIM_TRACE', str(pv_path))
+    robot_pv = RobotProcess(cfg_pv, dry_run=True, backend_factory=TracedBackend)
+    try:
+        res, _, _ = robot_pv.reserve(0)
+        assert robot_pv.submit(res, np.tile([.2]*6 + [.9], (50, 1)))
+        until(lambda: robot_pv.snapshot()['cursor'] >= 4)
+    finally:
+        robot_pv.close()
+    pv_trace = json.loads(pv_path.read_text())
+    assert len(pv_trace['commands']) > 0 and pv_trace['mit_commands'] == []
+
 def test_serial_preflight_and_read_only_feedback():
     cfg = DeployConfig.load().robot
     sdk = {'param_file': 'motor_param/6dof_Panthera_params_follower.yaml'}
@@ -85,8 +138,7 @@ def test_serial_preflight_and_read_only_feedback():
         run.return_value = SimpleNamespace(returncode=0, stdout='123', stderr='')
         with pytest.raises(RuntimeError, match='busy'):
             preflight(cfg, sdk)
-    with patch('deploy.panthera.robot.preflight'), patch.dict(sys.modules, Panthera_lib=Mock()):
-        backend = SDKBackend(cfg, True, sdk)
+    backend = FollowerDriver(cfg, True, Mock())
     fake = backend.robot
     fake.motor_count = 6
     motors = [SimpleNamespace(time=1, position=0., fault=0) for _ in range(7)]
@@ -99,9 +151,8 @@ def test_serial_preflight_and_read_only_feedback():
     fake.Joint_Pos_Vel.assert_not_called()
     fake.gripper_control.assert_not_called()
     fake.set_stop.assert_not_called()
-    backend.last_updates[2] -= .51
-    with pytest.raises(TimeoutError):
-        backend.feedback(None)
+    backend.monitor.updated[2] -= .51
+    assert backend.feedback(None) is None
     motors[1].fault = 1
     with pytest.raises(RuntimeError, match='fault'):
         backend.feedback(None)
@@ -243,7 +294,7 @@ def test_hardware_frame_numbers_and_partial_camera_start():
 def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_home, interrupted):
     from deploy.panthera.runner import run
 
-    cfg = DeployConfig.load(overrides=[f'robot.return_to_zero_on_exit={int(exit_home)}'])
+    cfg = DeployConfig.load(overrides=[f'robot.return_to_zero_on_exit={int(exit_home)}', 'robot.control_mode=pos_vel'])
     path = tmp_path / 'commands.json'
     monkeypatch.setenv('SIM_TRACE', str(path))
     robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
@@ -279,7 +330,7 @@ def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_ho
 def test_run_preserves_original_fault_and_skips_home(tmp_path, monkeypatch, source):
     from deploy.panthera.runner import run
 
-    cfg = DeployConfig.load()
+    cfg = DeployConfig.load(overrides=['robot.control_mode=pos_vel'])
     path = tmp_path / 'commands.json'
     monkeypatch.setenv('SIM_TRACE', str(path))
     robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
@@ -323,3 +374,48 @@ def test_run_preserves_original_fault_and_skips_home(tmp_path, monkeypatch, sour
         assert not transitions
     else:
         assert transitions and transitions[-1][1] == 0
+
+
+class GripperTracedBackend(SimulatedBackend):
+    def __init__(self, config, dry_run, sdk):
+        super().__init__(config, dry_run, sdk)
+        self.initial = np.array([.1, .2, 0., 0., 0., 0., config.gripper_closed])
+        self.path = Path(os.environ['SIM_TRACE'])
+        self.commands = []
+
+    def send(self, target, velocity, homing):
+        self.commands.append((target.tolist(), velocity.tolist(), bool(homing)))
+
+    def stop(self):
+        self.path.write_text(json.dumps(self.commands))
+
+
+def test_open_gripper_uses_non_homing_send_and_keeps_joints_fixed(tmp_path, monkeypatch):
+    cfg = DeployConfig.load(overrides=['robot.simulated=true', 'robot.control_mode=pos_vel'])
+    path = tmp_path / 'gripper.json'
+    monkeypatch.setenv('SIM_TRACE', str(path))
+    robot = RobotProcess(cfg, dry_run=False, backend_factory=GripperTracedBackend)
+    try:
+        robot.open_gripper()
+        snap = robot.snapshot()
+        assert snap['measured'][6] == pytest.approx(cfg.robot.gripper_open)
+        assert snap['last_target'][6] == pytest.approx(cfg.robot.gripper_open)
+        np.testing.assert_allclose(snap['last_target'][:6], [.1, .2, 0., 0., 0., 0.], atol=1e-9)
+        robot.home()
+        home_snap = robot.snapshot()
+        np.testing.assert_allclose(home_snap['last_target'][:6], np.zeros(6), atol=1e-9)
+        assert home_snap['last_target'][6] == pytest.approx(cfg.robot.gripper_open)
+    finally:
+        robot.close(return_to_zero=False)
+    commands = json.loads(path.read_text())
+    non_homing = [c for c in commands if not c[2]]
+    homing = [c for c in commands if c[2]]
+    assert non_homing and homing
+    grip = [c[0][6] for c in non_homing]
+    assert grip[0] < grip[-1] == pytest.approx(cfg.robot.gripper_open)
+    max_step = cfg.robot.max_gripper_step * abs(cfg.robot.gripper_open - cfg.robot.gripper_closed)
+    assert max(abs(b - a) for a, b in zip(grip, grip[1:])) <= max_step + 1e-9
+    for target, vel, _ in non_homing:
+        np.testing.assert_allclose(target[:6], [.1, .2, 0., 0., 0., 0.], atol=1e-9)
+        np.testing.assert_allclose(vel, np.zeros(6), atol=1e-9)
+    assert all(c[0][6] == pytest.approx(cfg.robot.gripper_open) for c in homing)

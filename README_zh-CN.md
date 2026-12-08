@@ -1135,6 +1135,34 @@ python -m deploy.tools.replay_action_smoothing "$episode_dir" --output /tmp/pant
 python -m pytest -q deploy/tests
 ```
 
+### 单臂遥操作与策略接管
+
+`teleop` 单独采集示教，无需策略服务。`dagger` 使用同一条从臂执行策略，支持人工接管；先用同一配置启动 `serve`。以下命令使用模拟双臂和模拟双相机：
+
+```bash
+profile=deploy/configs/openpi_panthera_15000_dagger.yaml
+sim=(--set robot.simulated=true --set dagger.leader_simulated=true --set cameras.simulated=true)
+bash deploy/scripts/panthera.sh check --config "$profile"
+bash deploy/scripts/panthera.sh teleop --config "$profile" "${sim[@]}"
+# 策略服务就绪后
+bash deploy/scripts/panthera.sh dagger --config "$profile" "${sim[@]}"
+```
+
+默认按空格暂停策略并进入 `ALIGNING`。从臂制动并保持，主臂对齐从臂的实测位姿，对齐完成即进入 `HUMAN` 并开始标记人工帧，主臂静止时也会打标。`teleop` 回合开局自动对齐后进入 `HUMAN`。`dagger` 在对齐或人工接管期间再按空格可交还策略。主从关节偏差持续超限或对齐超时会进入 HOLD，可再次请求对齐。策略或人工控制时，从臂六个关节的跟踪误差超限会触发 FAULT，双臂立即停机。夹爪接触物体产生的位置差不影响对齐和跟踪判定。脚踏板使用 `dagger.trigger_backend=evdev`，指定 `trigger_device`、`trigger_key`，可选 `trigger_mode=hold`（按下接管，松开交还）。终端键盘只支持切换。可用 `dagger.auto_takeover=true` 启用握住检测。
+
+回合结束后按 `s` 标记成功，随后输入 1–5 分；按 `f` 标记失败，按 `d` 丢弃，按 `q` 退出。也可输入 `s 4` 直接完成成功和评分。退出时未打标的回合保存为 `success=null`。数据目录包含双路视频、帧时间戳、逐拍命令和 `episode_meta.json`。人工段的 `action_sdk` 为同拍主臂读数，策略段为投影前目标；两者都保留夹爪原始弧度。实际下发命令在 `applied_sdk`。
+
+人工运行的 `python -m deploy.tools.bench_dual_arm` 默认只读；明确指定 `--leader-gravity-comp` 才输出补偿力矩。根据 P99 实测选择 30 的整数倍 `servo_hz`，确认主臂停放位和超时。正常关闭（含 Ctrl+C）时，主动主臂先停放再停机，关闭从臂回零只会让从臂制动后保持原位。两种采集模式的 `--dry-run` 仅保证从臂只读；主臂默认主动，可设置 `dagger.leader_active_in_dry_run=false`。
+
+在 `fluxvla` 环境导出，通过 `--image-keys` 可按头部、腕部顺序指定两个训练图像键：
+
+```bash
+python -m deploy.tools.export_dagger_dataset "$episode_dir" --output "$sft_dir" --mode hg-dagger-sft
+python -m deploy.tools.export_dagger_dataset "$episode_dir" --output "$arm_dir" --mode arm-awbc
+```
+
+默认每拍匹配最多早 50 ms 的相机帧。SFT 将连续人工片段独立成回合，默认至少 15 拍；`--include-autonomous` 也可纳入成功的纯自主回合。ARM 每个原回合输出一份 parquet，保留原始 `frame_index`；`timestamp` 对应重编码视频的位置。导出报告见 `meta/export_report.json`。训练读取 `action_key=action`、`window_start_idx=0` 可从同拍意图开始取动作窗口。
+
 ## 支持
 
 如果你在使用本仓库时遇到问题，欢迎联系我们。你可以直接联系 [mason@limxdynamics.com](mason@limxdynamics.com) 和 [wayne@limxdynamics.com](wayne@limxdynamics.com)，或在 Github 提交 issue 获取帮助。

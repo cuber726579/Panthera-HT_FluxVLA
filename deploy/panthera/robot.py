@@ -204,6 +204,22 @@ def _mit_params(robot):
     )
 
 
+def _advance_tick(now, major_tick, index, divisor, control_period_ns):
+    """Advance sub-tick index while staying phase-locked to the control-rate grid."""
+    index = (index + 1) % divisor
+    if index == 0:
+        major_tick += control_period_ns
+        if major_tick + control_period_ns <= now:
+            major_tick = now
+        return major_tick, major_tick, 0, major_tick
+    next_major = major_tick + control_period_ns
+    if now >= next_major:
+        major_tick = next_major if next_major + control_period_ns > now else now
+        return major_tick, major_tick, 0, major_tick
+    tick = major_tick + (index * control_period_ns) // divisor
+    return tick, major_tick, index, next_major
+
+
 def _control(config, dry_run, factory, pipe, name, lock, events):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     events.cancel_join_thread()
@@ -229,8 +245,9 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
         go_home = False
         plan = 0
         feedback_stale = False
-        tick = time.monotonic_ns()
-        next_control_tick = tick
+        major_tick = time.monotonic_ns()
+        tick = major_tick
+        next_control_tick = major_tick
         while True:
             now = time.monotonic_ns()
             if now >= tick:
@@ -329,12 +346,13 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                             q_sub = target.copy()
                             vel_sub = np.zeros(7)
                         backend.send_mit(q_sub, vel_sub, mit_params)
+                done_ns = time.monotonic_ns()
                 if target is not None:
-                    index = (index + 1) % divisor
-                tick += step_period_ns
-                if tick <= time.monotonic_ns():
-                    tick = time.monotonic_ns() + step_period_ns
-                next_control_tick = tick + ((-index) % divisor) * step_period_ns
+                    tick, major_tick, index, next_control_tick = _advance_tick(
+                        done_ns, major_tick, index, divisor, buffer.period_ns)
+                else:
+                    major_tick = done_ns + step_period_ns
+                    tick = next_control_tick = major_tick
             if transition is not None and transition[0] != 'open_gripper':
                 time.sleep(max(0, (tick - time.monotonic_ns()) / 1e9))
                 continue

@@ -208,3 +208,34 @@ class Timeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.install(res)
         self.assertFalse(self.buffer.points)
+
+
+class SubtickScheduler(unittest.TestCase):
+    def test_advance_tick_stays_phase_locked_under_subtick_jitter(self):
+        from deploy.panthera.robot import _advance_tick
+
+        period = round(1e9 / 30)
+        divisor = 6
+        t0 = 1_000_000_000
+        major = tick = t0
+        index = 0
+        # Simulate 500 30 Hz cycles where sub-ticks occasionally overrun 5.55 ms (taking 7-10 ms).
+        for step in range(500):
+            for sub in range(divisor):
+                work_ns = 8_000_000 if (step % 5 == 0 and sub == 1) else 1_000_000
+                now = max(tick, t0) + work_ns
+                tick, major, index, next_ctrl = _advance_tick(now, major, index, divisor, period)
+                if index != 0:
+                    self.assertEqual(next_ctrl, t0 + (step + 1) * period)
+            self.assertEqual(index, 0)
+            self.assertEqual(major, t0 + (step + 1) * period)
+            self.assertEqual(tick, major)
+
+    def test_advance_tick_skips_stale_subticks_on_major_overrun(self):
+        from deploy.panthera.robot import _advance_tick
+
+        period = round(1e9 / 30)
+        t0 = 1_000_000_000
+        # Sub-tick 1 finishes after next 30 Hz boundary -> skip straight to index 0 on next_major.
+        tick, major, index, next_ctrl = _advance_tick(t0 + period + 2_000_000, t0, 0, 6, period)
+        self.assertEqual((tick, major, index, next_ctrl), (t0 + period, t0 + period, 0, t0 + period))

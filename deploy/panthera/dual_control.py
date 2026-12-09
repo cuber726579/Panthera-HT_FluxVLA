@@ -10,7 +10,7 @@ import numpy as np
 import yaml
 
 from .leader import JointLimits
-from .robot import Health, SDKBackend, _STATE, preflight_dual
+from .robot import Health, SDKBackend, _STATE, preflight_dual, _advance_tick
 from .trajectory import JointMapping, JointTrackingError, SafetyProjector, TeleopProjector, TrajectoryBuffer, acceleration_step, braking_speed
 
 
@@ -296,11 +296,12 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
         follower.start()
         leader.start()
         hardware_call = False
-        period = round(1e9 / d.servo_hz)
+        control_period_ns = round(1e9 / r.control_hz)
         divisor = d.servo_hz // r.control_hz
-        tick = time.monotonic_ns()
+        major_tick = time.monotonic_ns()
+        tick = major_tick
         index = 0
-        next_follower = tick
+        next_follower = major_tick
         transition = measured = deferred = settled = mit_interp = None
         feedback_paused, resume_mode = False, None
         home_follower = park_leader = False
@@ -444,11 +445,8 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                     with lock:
                         state['control_mode'] = ctrl.mode
                         state['hold_reason'] = ctrl.reason
-                index = (index + 1) % divisor
-                tick += period
-                if tick <= time.monotonic_ns():
-                    tick = time.monotonic_ns() + period
-                next_follower = tick + ((-index) % divisor) * period
+                tick, major_tick, index, next_follower = _advance_tick(
+                    time.monotonic_ns(), major_tick, index, divisor, control_period_ns)
             if not pipe.poll(max(0, (tick - time.monotonic_ns()) / 1e9)):
                 continue
             try:

@@ -537,3 +537,48 @@ def test_launcher_default_help_and_invalid_command(tmp_path, monkeypatch):
         assert expected in result.stdout
     result = subprocess.run([LAUNCHER, 'invalid'], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 2 and 'Usage:' in result.stderr and not result.stdout
+
+
+def test_openwam_20k_profile_and_server_overrides():
+    path = DEFAULT_CONFIG.parent / 'openwam_panthera_20k.yaml'
+    cfg = DeployConfig.load(path, environ={})
+    assert (cfg.trajectory.inference_mode, cfg.trajectory.horizon, cfg.trajectory.execute_steps) == ('sync', 32, 32)
+    assert cfg.robot.max_target_jump == 0.75
+    assert DeployConfig.load_policy(path, environ={}) == cfg.policy
+    assert cfg.session.instruction == 'Pick up the pill bottle and place it on the pad.'
+    assert (cfg.policy.model, cfg.policy.param_dtype, cfg.policy.dit_quant) == ('PantheraOpenWAM', 'checkpoint', 'fp8')
+    assert cfg.policy.denoise_steps == 10
+    policy = DeployConfig.load_policy(path, ['policy.denoise_steps=6', 'policy.dit_quant=int8'], environ={})
+    command, env = build_serve_command(policy, executable='python', device='cpu')
+    bundle = ROOT / 'checkpoints/panthera_openwam_20k_deploy'
+    assert command[command.index('--ckpt-path') + 1] == str(bundle / 'checkpoint_deploy_bf16.safetensors')
+    assert command[command.index('--config') + 1] == str(ROOT / 'configs/openwam/panthera_inference.py')
+    assert 'inference_model.denoising_steps=6' in command and 'inference_model.dit_quant=int8' in command
+    assert f'inference.dataset.prompt_cache_path={bundle}/prompt_embeds.pt' in command
+    assert Path(policy.urdf_path) == Path(cfg.robot.sdk_root) / 'panthera_python/Panthera-HT_description/urdf/panthera_6dof.urdf'
+    assert f'inference.dataset.urdf_path={policy.urdf_path}' in command
+    assert f'inference.denormalize_action.urdf_path={policy.urdf_path}' in command
+    assert env['PANTHERA_NORM_STATS'] == str(bundle / 'normalization_stats.npy')
+    assert f'inference.dataset.norm_stats={env["PANTHERA_NORM_STATS"]}' in command
+    with pytest.raises(ValueError, match='dit_quant'):
+        DeployConfig.load_policy(path, ['policy.dit_quant=bad'])
+
+
+def test_openwam_remote_urdf_overrides(tmp_path):
+    profile = DEFAULT_CONFIG.parent / 'openwam_panthera_20k.yaml'
+    env_path, cli_path = tmp_path / 'env.urdf', tmp_path / 'cli.urdf'
+    env = {'SDK_ROOT': str(tmp_path / 'missing-sdk'), 'PANTHERA_OPENWAM_URDF': str(env_path)}
+    for overrides, expected in [([], env_path), ([f'policy.urdf_path={cli_path}'], cli_path)]:
+        policy = DeployConfig.load_policy(profile, overrides, environ=env)
+        assert Path(policy.urdf_path) == expected
+        command, _ = build_serve_command(policy, executable='python', device='cpu')
+        assert f'inference.dataset.urdf_path={expected}' in command
+        assert f'inference.denormalize_action.urdf_path={expected}' in command
+    assert DeployConfig.load_policy(DEFAULT_CONFIG, environ=env).urdf_path is None
+
+
+@pytest.mark.parametrize('field', ['prompt_cache', 'urdf_path'])
+@pytest.mark.parametrize('load', [DeployConfig.load, DeployConfig.load_policy])
+def test_openwam_paths_rejected_on_other_models(field, load):
+    with pytest.raises(ValueError, match=field):
+        load(DEFAULT_CONFIG, [f'policy.{field}=asset'], environ={})

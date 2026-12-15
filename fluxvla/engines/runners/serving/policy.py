@@ -134,7 +134,7 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
     data_stats = section.get('dataset', {}).get('norm_stats', default_stats)
     if isinstance(data_stats, dict):
         vla.norm_stats = data_stats
-    elif data_stats and os.path.isfile(data_stats):
+    elif data_stats and Path(data_stats).suffix.lower() == '.json' and os.path.isfile(data_stats):
         with open(data_stats, encoding='utf-8') as f:
             vla.norm_stats = json.load(f)
         print(f'[serve] Loaded norm_stats from {data_stats}')
@@ -151,9 +151,8 @@ def build_policy(cfg, ckpt_path, device, dataset_key=None, dtype_name=None):
         ds_type = dataset_cfg.get('type', '')
         if ds_type == 'PrivateInferenceDataset':
             dataset_cfg.setdefault('output_device', str(device))
-        if 'model_path' not in dataset_cfg and 'Libero' not in ds_type:
-            dataset_cfg['model_path'] = os.path.dirname(
-                os.path.dirname(ckpt_path))
+        if 'Libero' not in ds_type and ds_type != 'PantheraOpenWAMInputs':
+            dataset_cfg.setdefault('model_path', str(ckpt_path.parent.parent))
         if 'task_suite_name' not in dataset_cfg and 'Libero' in ds_type:
             if 'task_suite_name' in section:
                 dataset_cfg['task_suite_name'] = section.task_suite_name
@@ -251,6 +250,7 @@ class InferencePolicy:
             batch['unnorm_key'] = unnorm_key
         if stateless:
             batch['reset_history'] = True
+        if stateless or (seed is not None and getattr(self.vla, 'uses_request_seed', False)):
             batch['seed'] = seed
         if 'noise' in obs:
             batch['noise'] = torch.as_tensor(obs['noise'])

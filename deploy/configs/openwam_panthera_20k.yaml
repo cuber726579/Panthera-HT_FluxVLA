@@ -1,0 +1,24 @@
+# Joint-space inference uses Pinocchio (pip package pin==2.7.0) on the policy host.
+robot:
+  max_target_jump: 0.75
+trajectory:
+  inference_mode: sync
+  horizon: 32
+  execute_steps: 32
+  rtc_method: none
+policy:
+  model: PantheraOpenWAM
+  model_config: ${ROOT}/configs/openwam/panthera_inference.py
+  checkpoint: ${ROOT}/checkpoints/panthera_openwam_20k_deploy/checkpoint_deploy_bf16.safetensors
+  statistics: ${ROOT}/checkpoints/panthera_openwam_20k_deploy/normalization_stats.npy
+  # Policy hosts without the SDK can use --set policy.urdf_path=... or PANTHERA_OPENWAM_URDF.
+  urdf_path: ${SDK_ROOT}/panthera_python/Panthera-HT_description/urdf/panthera_6dof.urdf
+  prompt_cache: ${ROOT}/checkpoints/panthera_openwam_20k_deploy/prompt_embeds.pt
+  param_dtype: checkpoint
+  denoise_steps: 10
+  dit_quant: fp8
+recorder:
+  log_root: ${ROOT}/deploy/runs/openwam
+session:
+  instruction: Pick up the pill bottle and place it on the pad.
+  state_source: measured

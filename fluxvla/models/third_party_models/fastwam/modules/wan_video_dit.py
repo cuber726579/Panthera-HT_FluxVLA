@@ -303,12 +303,14 @@ class WanVideoDiT(torch.nn.Module):
         action_group_causal_mask_mode = "causal",
         video_attention_mask_mode: str = "bidirectional",
         use_gradient_checkpointing: bool = False,
+        linear_patch_embedding: bool = False,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.in_dim = in_dim
         self.freq_dim = freq_dim
         self.patch_size = patch_size
+        self.linear_patch_embedding = linear_patch_embedding
         self.num_heads = num_heads
         self.attn_head_dim = attn_head_dim
         self.seperated_timestep = seperated_timestep
@@ -368,7 +370,14 @@ class WanVideoDiT(torch.nn.Module):
 
 
     def patchify(self, x: torch.Tensor, control_camera_latents_input: Optional[torch.Tensor] = None):
-        x = self.patch_embedding(x)
+        if self.linear_patch_embedding:
+            # OpenWAM uses GEMM for its non-overlapping Conv3d patches.
+            pt, ph, pw = self.patch_size
+            patches = rearrange(x, 'b c (t p) (h q) (w r) -> b t h w (c p q r)', p=pt, q=ph, r=pw)
+            x = F.linear(patches, self.patch_embedding.weight.flatten(1), self.patch_embedding.bias)
+            x = x.permute(0, 4, 1, 2, 3).contiguous()
+        else:
+            x = self.patch_embedding(x)
         if self.control_adapter is not None and control_camera_latents_input is not None:
             y_camera = self.control_adapter(control_camera_latents_input)
             x = [u + v for u, v in zip(x, y_camera)]

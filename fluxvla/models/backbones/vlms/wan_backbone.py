@@ -72,9 +72,10 @@ class WanBaseBackbone(nn.Module):
             if module is not None:
                 module.eval()
 
-    def _prepare_prompt_inputs(self, lang_tokens, lang_masks):
-        tokens = lang_tokens.to(self.device)
-        masks = lang_masks.to(self.device, dtype=torch.bool)
+    def _prepare_prompt_inputs(self, lang_tokens, lang_masks, device=None):
+        device = self.device if device is None else device
+        tokens = lang_tokens.to(device)
+        masks = lang_masks.to(device, dtype=torch.bool)
         if tokens.ndim == 1:
             tokens = tokens.unsqueeze(0)
         if masks.ndim == 1:
@@ -93,7 +94,8 @@ class WanBaseBackbone(nn.Module):
         if text_encoder is None:
             raise ValueError('Token encoding requires a loaded text encoder.')
 
-        tokens, masks = self._prepare_prompt_inputs(lang_tokens, lang_masks)
+        encoder_device = next(text_encoder.parameters(), lang_tokens).device
+        tokens, masks = self._prepare_prompt_inputs(lang_tokens, lang_masks, encoder_device)
         prompt_emb = text_encoder(tokens, masks).clone()
         if output_dtype is not None:
             prompt_emb = prompt_emb.to(dtype=output_dtype)

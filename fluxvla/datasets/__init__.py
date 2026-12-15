@@ -15,6 +15,7 @@
 from .arm_dataset import *  # noqa: F401, F403
 from .balanced_dataset_wrapper import *  # noqa: F401, F403
 from .dataset_wrapper import *  # noqa: F401, F403
+from .panthera_openwam import DenormalizePantheraOpenWAM, PantheraOpenWAMInputs  # noqa: F401
 from .parquet_dataset import *  # noqa: F401, F403
 from .parquet_dataset_v3 import *  # noqa: F401, F403
 from .sarm_dataset import *  # noqa: F401, F403

@@ -215,8 +215,17 @@ class PolicyEndpointConfig:
     moe_backend: str = ''
     denoise_steps: int = 10
     kernel_backend: str = ''
+    prompt_cache: str | None = None
+    dit_quant: str = ''
+    urdf_path: str | None = None
 
     def validate_kernel_backend(self):
+        if self.dit_quant and (self.model != 'PantheraOpenWAM' or self.dit_quant not in ('none', 'fp8', 'int8')):
+            raise ValueError(f'Invalid dit_quant {self.dit_quant!r} for {self.model}')
+        if self.model != 'PantheraOpenWAM':
+            for name in ('prompt_cache', 'urdf_path'):
+                if getattr(self, name) is not None:
+                    raise ValueError(f'policy.{name} requires PantheraOpenWAM')
         if self.kernel_backend and (
                 self.model != 'PI05FlowMatchingRTCInference' or
                 self.kernel_backend not in ('cublas', 'triton_legacy', 'fp8', 'fp8_prefill', 'mxfp8', 'nvfp4')):
@@ -275,7 +284,7 @@ class DeployConfig:
         env_keys = {'INFERENCE_MODE': 'trajectory.inference_mode', 'RTC_METHOD': 'trajectory.rtc_method',
                     'RTC_DELAY_STEPS': 'trajectory.rtc_delay_steps', 'RTC_USE_VJP': 'trajectory.rtc_use_vjp',
                     'POLICY_ENDPOINT': 'policy.endpoint', 'SDK_ROOT': 'robot.sdk_root'}
-        sdk_root_overridden = False
+        overridden = set()
         for option in [*(f'{key}={env[name]}' for name, key in env_keys.items() if env.get(name)), *overrides]:
             key, sep, value = option.partition('=')
             group, _, name = key.partition('.')
@@ -289,18 +298,22 @@ class DeployConfig:
             if typ is bool and type(parsed) is int and parsed in (0, 1):
                 parsed = bool(parsed)
             data[group][name] = parsed
-            if key == 'robot.sdk_root':
-                sdk_root_overridden = True
+            overridden.add(key)
+
+        if (data['policy']['model'] == 'PantheraOpenWAM' and 'policy.urdf_path' not in overridden
+                and env.get('PANTHERA_OPENWAM_URDF')):
+            data['policy']['urdf_path'] = env['PANTHERA_OPENWAM_URDF']
 
         variables = {'ROOT': str(ROOT)}
         for group, key in [('robot', 'sdk_root'), ('robot', 'robot_config'), ('dagger', 'leader_config'), ('recorder', 'log_root'),
-                           *(('policy', k) for k in ('model_config', 'checkpoint', 'statistics', 'tokenizer_root'))]:
+                           *(('policy', k) for k in ('model_config', 'checkpoint', 'statistics', 'tokenizer_root',
+                                                     'prompt_cache', 'urdf_path'))]:
             value = data[group][key]
             if value:
                 path = (ROOT / Path(Template(value).substitute(variables)).expanduser()).resolve()
                 if key == 'sdk_root':
                     sibling_sdk = ROOT.parent / 'Panthera-HT_SDK'
-                    if not sdk_root_overridden and not path.exists() and sibling_sdk.exists():
+                    if 'robot.sdk_root' not in overridden and not path.exists() and sibling_sdk.exists():
                         path = sibling_sdk.resolve()
                     variables['SDK_ROOT'] = str(path)
                 data[group][key] = str(path)
@@ -361,8 +374,8 @@ class DeployConfig:
             raise ValueError('prefill_interval must be at least 1')
         if t.prefill_interval > 1 and (p.model != 'PI05FlowMatchingRTCInference' or t.inference_mode != 'async'):
             raise ValueError('prefill_interval > 1 requires async PI05FlowMatchingRTCInference')
-        if p.model == 'PI05FlowMatchingInference' and t.rtc_method != 'none':
-            raise ValueError('PI05FlowMatchingInference does not support RTC conditioning')
+        if p.model in ('PI05FlowMatchingInference', 'PantheraOpenWAM') and t.rtc_method != 'none':
+            raise ValueError(f'{p.model} does not support RTC conditioning')
         if (t.inference_mode not in ('sync', 'async') or t.rtc_method not in ('none', 'prefix', 'guidance')
                 or t.inference_mode == 'sync' and t.rtc_method != 'none'
                 or t.rtc_use_vjp and t.rtc_method != 'guidance'

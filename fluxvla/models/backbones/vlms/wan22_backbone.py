@@ -60,9 +60,6 @@ class Wan22Backbone(WanBaseBackbone):
         super().__init__(device=device, torch_dtype=torch_dtype)
         if vae is None:
             raise ValueError('`Wan22Backbone` requires a `vae` module.')
-        if text_encoder is None:
-            raise ValueError(
-                '`Wan22Backbone` requires a `text_encoder` module.')
         self.vae = vae
         self.text_encoder = text_encoder
         self.text_embed_cache_context_len = int(text_embed_cache_context_len)

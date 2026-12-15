@@ -15,7 +15,18 @@ def policy_overrides(policy: PolicyEndpointConfig) -> tuple[dict, dict[str, str]
     if policy.statistics:
         env['PANTHERA_NORM_STATS'] = policy.statistics
         options['inference.dataset.norm_stats'] = policy.statistics
-    if policy.tokenizer_root:
+    if policy.model == 'PantheraOpenWAM':
+        options['inference_model.denoising_steps'] = policy.denoise_steps
+        if policy.urdf_path:
+            options['inference.dataset.urdf_path'] = policy.urdf_path
+            options['inference.denormalize_action.urdf_path'] = policy.urdf_path
+        if policy.dit_quant:
+            options['inference_model.dit_quant'] = policy.dit_quant
+        if policy.prompt_cache is not None or policy.tokenizer_root:
+            options['inference.dataset.prompt_cache_path'] = policy.prompt_cache
+        if policy.tokenizer_root:
+            options['inference.dataset.tokenizer_path'] = policy.tokenizer_root
+    elif policy.tokenizer_root:
         env['QWEN3VL_PATH'] = policy.tokenizer_root
     if policy.moe_backend:
         options['inference_model.moe_backend'] = policy.moe_backend

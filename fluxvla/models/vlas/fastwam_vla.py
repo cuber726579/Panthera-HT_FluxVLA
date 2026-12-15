@@ -86,10 +86,11 @@ class FastWAMVLA(BaseVLA):
             name_mapping=None,
             strict_mapping=True,
         )
-        if pretrained_name_or_path is None:
+        if pretrained_name_or_path is None and torch.device(device).type != 'meta':
             raise ValueError(
                 'FastWAMVLA requires a complete `.safetensors` checkpoint.')
-        if not str(pretrained_name_or_path).endswith('.safetensors'):
+        if pretrained_name_or_path is not None and not str(
+                pretrained_name_or_path).endswith('.safetensors'):
             raise ValueError(
                 'FastWAM base weights must be a complete `.safetensors` '
                 f'checkpoint, got: {pretrained_name_or_path}')
@@ -144,9 +145,12 @@ class FastWAMVLA(BaseVLA):
             device=device, dtype=self.torch_dtype)
         action_expert = ActionDiT(**action_dit_config).to(
             device=device, dtype=self.torch_dtype)
-        vae = WanVideoVAE38().to(device=device, dtype=self.torch_dtype)
-        text_encoder = WanTextEncoder().to(
-            device=device, dtype=self.torch_dtype)
+        vae = WanVideoVAE38(
+            with_decoder=backbone_cfg.get('with_vae_decoder', True)).to(
+                device=device, dtype=self.torch_dtype)
+        text_encoder = None
+        if backbone_cfg.get('with_text_encoder', True):
+            text_encoder = WanTextEncoder().to(device=device, dtype=self.torch_dtype)
 
         mot = MoT(
             mixtures={

@@ -666,7 +666,7 @@ class _VAECacheBase(nn.Module):
     """Cache management shared by the Wan2.2 VAE encoder and decoder."""
 
     def clear_cache(self):
-        self._conv_num = count_conv3d(self.decoder)
+        self._conv_num = count_conv3d(self.decoder) if self.decoder is not None else 0
         self._conv_idx = [0]
         self._feat_map = [None] * self._conv_num
         # cache encode
@@ -855,7 +855,7 @@ class VideoVAE38_(_VAECacheBase):
                  num_res_blocks=2,
                  attn_scales=[],
                  temperal_downsample=[False, True, True],
-                 dropout=0.0):
+                 dropout=0.0, with_decoder=True):
         super().__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -870,8 +870,13 @@ class VideoVAE38_(_VAECacheBase):
                                     attn_scales, self.temperal_downsample, dropout)
         self.conv1 = CausalConv3d(z_dim * 2, z_dim * 2, 1)
         self.conv2 = CausalConv3d(z_dim, z_dim, 1)
-        self.decoder = Decoder3d_38(dec_dim, z_dim, dim_mult, num_res_blocks,
-                                    attn_scales, self.temperal_upsample, dropout)
+        self.dec_dim = dec_dim
+        self.dropout = dropout
+        self.decoder = self.build_decoder() if with_decoder else None
+
+    def build_decoder(self):
+        return Decoder3d_38(self.dec_dim, self.z_dim, self.dim_mult, self.num_res_blocks,
+                            self.attn_scales, self.temperal_upsample, self.dropout)
 
 
     def encode(self, x, scale):
@@ -932,7 +937,7 @@ class VideoVAE38_(_VAECacheBase):
 
 class WanVideoVAE38(_WanVideoVAEBase):
 
-    def __init__(self, z_dim=48, dim=160):
+    def __init__(self, z_dim=48, dim=160, with_decoder=True):
         super().__init__()
 
         mean = [
@@ -956,7 +961,7 @@ class WanVideoVAE38(_WanVideoVAEBase):
         self.scale = [self.mean, 1.0 / self.std]
 
         # init model
-        self.model = VideoVAE38_(z_dim=z_dim, dim=dim).eval().requires_grad_(False)
+        self.model = VideoVAE38_(z_dim=z_dim, dim=dim, with_decoder=with_decoder).eval().requires_grad_(False)
         self.upsampling_factor = 16
         self.temporal_downsample_factor = 4
         self.z_dim = z_dim

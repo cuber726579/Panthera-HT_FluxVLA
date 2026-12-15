@@ -220,7 +220,7 @@ def _advance_tick(now, major_tick, index, divisor, control_period_ns):
     return tick, major_tick, index, next_major
 
 
-def _control(config, dry_run, factory, pipe, name, lock, events):
+def _control(config, dry_run, factory, pipe, name, lock, events, cockpit=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     events.cancel_join_thread()
     memory = SharedMemory(name=name)
@@ -249,6 +249,14 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
         tick = major_tick
         next_control_tick = major_tick
         while True:
+            if cockpit and not transition and cockpit[1].value and buffer.points:
+                buffer.clear()
+            if cockpit and transition:
+                op, ident = transition
+                interrupt = cockpit[1].value
+                if (op == 'open_gripper' and interrupt) or (op == 'home' and interrupt == 2):
+                    transition, settled, phase = ('hold', ident), None, Health.BRAKING
+                    go_home = False
             now = time.monotonic_ns()
             if now >= tick:
                 measured = backend.feedback(target)
@@ -326,6 +334,7 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                             held = transition is not None and not go_home and not np.any(v)
                             finished = held or (settled is not None and now - settled >= 200_000_000)
                         if finished:
+                            finished_steps = buffer.cursor
                             buffer.cursor = plan = 0
                             if transition[0] != 'close':
                                 phase = Health.READY
@@ -336,7 +345,7 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                             op, ident = transition
                             if op == 'close':
                                 break
-                            pipe.send((ident, None))
+                            pipe.send((ident, finished_steps if cockpit else None))
                             transition, settled = None, None
                     elif mit_all and target is not None:
                         if mit_interp is not None:
@@ -381,8 +390,10 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
                 reservation = buffer.reserve(time.monotonic_ns(), *args)
                 pipe.send((ident, (reservation, target.copy(), measured.copy())))
             elif op == 'submit':
+                if cockpit:
+                    buffer.max_steps = cockpit[0].value
                 reservation, actions, limit = args
-                accepted = (False if feedback_stale else
+                accepted = (False if feedback_stale or cockpit and cockpit[1].value else
                             buffer.install(reservation, actions, target, velocity, next_tick=next_control_tick, limit=limit))
                 with lock:
                     state['remaining'], state['resync'] = len(buffer.points), buffer.resync
@@ -407,7 +418,12 @@ def _control(config, dry_run, factory, pipe, name, lock, events):
 
 @contextmanager
 def protected_cleanup():
-    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    previous = signal.getsignal(signal.SIGINT)
+    # The cockpit handler only sets an exit flag, so it also works during parking.
+    if getattr(previous, 'flag_only', False):
+        yield
+        return
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         yield
     finally:
@@ -415,8 +431,9 @@ def protected_cleanup():
 
 
 class RobotProcess:
-    def __init__(self, config, *, dry_run=False, backend_factory=None, leader_factory=None):
+    def __init__(self, config, *, dry_run=False, backend_factory=None, leader_factory=None, cockpit=False):
         self.config = config
+        self.cockpit = cockpit
         ctx = mp.get_context('spawn')
         self.lock = ctx.Lock()
         self.memory = SharedMemory(create=True, size=_STATE.itemsize)
@@ -435,6 +452,10 @@ class RobotProcess:
             leader = leader_factory or (SimulatedLeaderBackend if config.dagger.leader_simulated else SDKLeaderBackend)
             self.error_pipe, error_writer = ctx.Pipe(duplex=False)
             args = (config, dry_run, backend, leader, *args[3:], error_writer)
+        if cockpit:
+            self.episode_limit = ctx.Value('i', config.session.max_steps)
+            self.park_interrupt = ctx.Value('i', 0)
+            args += ((self.episode_limit, self.park_interrupt),)
         self.process = ctx.Process(target=target, args=args, name='panthera-control')
         self.closed = False
         try:
@@ -516,12 +537,16 @@ class RobotProcess:
 
     def home(self):
         with protected_cleanup():
-            self._command('home')
+            count = self._command('home')
+            if self.cockpit:
+                return count
 
     def open_gripper(self):
         return self._command('open_gripper')
 
-    def close(self, *, return_to_zero=True):
+    def close(self, *, return_to_zero=None):
+        if return_to_zero is None:
+            return_to_zero = not self.cockpit
         if self.closed:
             return
         self.closed = True
@@ -552,7 +577,8 @@ class RobotProcess:
             resources.callback(self.events.close)
             if self.process.pid and self.process.is_alive():
                 try:
-                    args = (home_allowed, normal_close) if self.config.dagger.enabled else (home_allowed,)
+                    park_leader = home_allowed if self.cockpit else normal_close
+                    args = (home_allowed, park_leader) if self.config.dagger.enabled else (home_allowed,)
                     self.pipe.send(('close', 0, args))
                 except (BrokenPipeError, OSError):
                     pass

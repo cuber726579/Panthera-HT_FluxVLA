@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -23,7 +24,7 @@ def _rtc_request(trajectory, actions, prefix):
         max_guidance_weight=trajectory.rtc_guidance_weight))
 
 
-def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
+def run_episode(config, robot, cameras, client, recorder, budget, trigger=None, should_stop=None, on_prediction=None):
     trajectory, session = config.trajectory, config.session
     mapping = JointMapping(config.robot)
     asynchronous = trajectory.inference_mode == 'async'
@@ -35,6 +36,8 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
     hold_reason = None
     last_mode = None
     while True:
+        if should_stop and (reason := should_stop()):
+            return reason
         for event in robot.drain_events():
             recorder.event(**event)
         status = robot.snapshot()
@@ -111,9 +114,13 @@ def run_episode(config, robot, cameras, client, recorder, budget, trigger=None):
             if reply is not None:
                 if reply['request_id'] != request_id:
                     raise RuntimeError('Unexpected policy request ID')
+                if should_stop and (reason := should_stop()):
+                    return reason
                 accepted = robot.submit(reservation, reply['actions'],
                                         None if asynchronous else trajectory.execute_steps)
                 elapsed = time.monotonic() - start
+                if on_prediction:
+                    on_prediction(elapsed)
                 budget.observe(elapsed)
                 recorder.event(event='prediction', chunk=chunk, request_id=request_id, accepted=accepted,
                                reuse_prefill=reuse_prefill,
@@ -308,7 +315,7 @@ def _collect(mode, config, robot, cameras, client, budget, trigger, interactive)
     robot.close(return_to_zero=False)
 
 
-def run(mode, config, *, interactive=None, dry_run=False, trigger=None):
+def run(mode, config, *, interactive=None, dry_run=False, trigger=None, control_socket=None):
     if mode == 'check':
         print(f'Configuration OK: {config.robot.robot_config} | {config.policy.model} | {config.policy.endpoint}')
         return
@@ -322,7 +329,10 @@ def run(mode, config, *, interactive=None, dry_run=False, trigger=None):
     dual = mode in ('dagger', 'teleop')
     if dual != config.dagger.enabled:
         raise ValueError('teleop/dagger require dagger.enabled=true; rollout/dry-run require false')
-    interactive = (dual or mode == 'rollout') and sys.stdin.isatty() if interactive is None else interactive
+    if interactive is None:
+        requested = os.environ.get('FLUXVLA_INTERACTIVE', '').strip().lower() in ('1', 'true', 'yes')
+        interactive = (requested and (dual or mode in ('rollout', 'dry-run'))
+                       or (dual or mode == 'rollout') and sys.stdin.isatty())
     with ExitStack() as stack:
         budget = DelayBudget(config.robot.control_hz, t.rtc_initial_delay_s, t.rtc_margin_steps,
                              t.rtc_delay_steps, horizon=t.horizon)
@@ -343,7 +353,11 @@ def run(mode, config, *, interactive=None, dry_run=False, trigger=None):
             trigger = trigger or make_trigger(config.dagger)
             trigger.start()
             stack.callback(trigger.close)
-        robot = stack.enter_context(_closing(RobotProcess(config, dry_run=dry_run or mode == 'dry-run')))
+        robot_options = {'cockpit': True} if control_socket else {}
+        robot = stack.enter_context(_closing(RobotProcess(config, dry_run=dry_run or mode == 'dry-run', **robot_options)))
+        if control_socket:
+            from .cockpit_bridge import cockpit_session
+            return cockpit_session(control_socket, mode, config, robot, cameras, client, budget, trigger)
         if dual:
             return _collect(mode, config, robot, cameras, client, budget, trigger, interactive)
         while True:
@@ -395,6 +409,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['check', 'dry-run', 'rollout', 'dagger', 'teleop'], nargs='?', default='check')
     parser.add_argument('--config', type=Path)
+    parser.add_argument('--control-socket', type=Path, default=os.environ.get('FLUXVLA_CONTROL_SOCKET') or None)
+    parser.add_argument('--interactive', action='store_true', help='Read additional episodes from stdin')
     parser.add_argument('--dry-run', action='store_true', help='Read-only follower in teleop/dagger')
     parser.add_argument('--set', dest='overrides', action='append', default=[], metavar='SECTION.KEY=VALUE')
     args = parser.parse_args()
@@ -402,7 +418,12 @@ def main():
     if args.dry_run and not dual:
         parser.error('--dry-run applies to teleop/dagger')
     path = args.config or (DEFAULT_CONFIG.with_name('openpi_panthera_15000_dagger.yaml') if dual else DEFAULT_CONFIG)
-    run(args.mode, DeployConfig.load(path, args.overrides), dry_run=args.dry_run)
+    try:
+        run(args.mode, DeployConfig.load(path, args.overrides), dry_run=args.dry_run,
+            interactive=True if args.interactive else None, control_socket=args.control_socket)
+    except KeyboardInterrupt:
+        if not args.control_socket:
+            raise
 
 
 if __name__ == '__main__':

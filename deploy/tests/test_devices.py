@@ -235,7 +235,7 @@ class FakeSensor:
         self._is_color = is_color
         self._supported = set(supported) if supported is not None else {
             'enable_auto_exposure', 'exposure', 'gain',
-            'enable_auto_white_balance', 'white_balance', 'power_line_frequency',
+            'enable_auto_white_balance', 'white_balance', 'hue', 'power_line_frequency',
         }
         self._ranges = ranges or {}
         self.calls = []
@@ -269,6 +269,7 @@ class FakeRealSense:
         gain='gain',
         enable_auto_white_balance='enable_auto_white_balance',
         white_balance='white_balance',
+        hue='hue',
         power_line_frequency='power_line_frequency',
     )
 
@@ -324,8 +325,8 @@ def test_camera_manual_options_support_d435i_and_d405_and_cleanup_on_error():
     cfg = replace(
         DeployConfig.load().cameras,
         camera_warmup_frames=2,
-        head_exposure=160, head_gain=48, head_white_balance=6500,
-        wrist_exposure=20000, wrist_gain=18, wrist_white_balance=5400,
+        head_exposure=200, head_gain=18, head_white_balance=6300, head_hue=11,
+        wrist_exposure=20000, wrist_gain=18, wrist_white_balance=5400, wrist_hue=0,
         power_line_frequency=1,
     )
     head_depth = FakeSensor('Stereo Module', active_streams=(), is_color=False)
@@ -343,13 +344,13 @@ def test_camera_manual_options_support_d435i_and_d405_and_cleanup_on_error():
     assert head_depth.calls == []
     assert head_rgb.calls == [
         ('power_line_frequency', 1),
-        ('enable_auto_exposure', 0), ('exposure', 160), ('gain', 48),
-        ('enable_auto_white_balance', 0), ('white_balance', 6500),
+        ('enable_auto_exposure', 0), ('exposure', 200), ('gain', 18),
+        ('enable_auto_white_balance', 0), ('white_balance', 6300), ('hue', 11),
     ]
     assert wrist_stereo.calls == [
         ('power_line_frequency', 1),
         ('enable_auto_exposure', 0), ('exposure', 20000), ('gain', 18),
-        ('enable_auto_white_balance', 0), ('white_balance', 5400),
+        ('enable_auto_white_balance', 0), ('white_balance', 5400), ('hue', 0),
     ]
 
     # Out-of-range option raises actionable ValueError and cleans up already-started pipelines.

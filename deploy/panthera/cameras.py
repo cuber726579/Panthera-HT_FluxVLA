@@ -34,8 +34,8 @@ def _set_sensor_option(sensor, option, value, key, label):
         raise ValueError(f'{key}: failed to set {label}={value}{detail}: {exc}') from exc
 
 
-def _configure_color_sensor(rs, profile, key, *, exposure, gain, white_balance, power_line_frequency):
-    if all(v is None for v in (exposure, gain, white_balance, power_line_frequency)):
+def _configure_color_sensor(rs, profile, key, *, exposure, gain, white_balance, hue, power_line_frequency):
+    if all(v is None for v in (exposure, gain, white_balance, hue, power_line_frequency)):
         return
     sensor = _color_sensor(rs, profile, key)
     requested = (
@@ -43,6 +43,7 @@ def _configure_color_sensor(rs, profile, key, *, exposure, gain, white_balance, 
         (rs.option.exposure, exposure, 'exposure'),
         (rs.option.gain, gain, 'gain'),
         (rs.option.white_balance, white_balance, 'white_balance'),
+        (rs.option.hue, hue, 'hue'),
     )
     unsupported = [label for opt, val, label in requested if val is not None and not sensor.supports(opt)]
     if unsupported:
@@ -60,8 +61,10 @@ def _configure_color_sensor(rs, profile, key, *, exposure, gain, white_balance, 
         if sensor.supports(rs.option.enable_auto_white_balance):
             _set_sensor_option(sensor, rs.option.enable_auto_white_balance, 0, key, 'enable_auto_white_balance')
         _set_sensor_option(sensor, rs.option.white_balance, white_balance, key, 'white_balance')
-    logging.info('%s manual color options applied: exposure=%s gain=%s white_balance=%s power_line_frequency=%s',
-                 key, exposure, gain, white_balance, power_line_frequency)
+    if hue is not None:
+        _set_sensor_option(sensor, rs.option.hue, hue, key, 'hue')
+    logging.info('%s manual color options applied: exposure=%s gain=%s white_balance=%s hue=%s power_line_frequency=%s',
+                 key, exposure, gain, white_balance, hue, power_line_frequency)
 
 
 class Cameras:
@@ -77,12 +80,8 @@ class Cameras:
             self._thread(self._dispatch)
             if not config.simulated:
                 import pyrealsense2 as rs
-            camera_specs = (
-                ('cam_high', config.head_serial, config.head_exposure, config.head_gain, config.head_white_balance),
-                ('cam_left_wrist', config.wrist_serial, config.wrist_exposure, config.wrist_gain,
-                 config.wrist_white_balance),
-            )
-            for key, serial, exposure, gain, white_balance in camera_specs:
+            for key, role in (('cam_high', 'head'), ('cam_left_wrist', 'wrist')):
+                serial = getattr(config, f'{role}_serial')
                 pipeline = None
                 if not config.simulated:
                     pipeline, settings = rs.pipeline(), rs.config()
@@ -93,7 +92,8 @@ class Cameras:
                     self.pipelines.append(pipeline)
                     _configure_color_sensor(
                         rs, profile, key,
-                        exposure=exposure, gain=gain, white_balance=white_balance,
+                        exposure=getattr(config, f'{role}_exposure'), gain=getattr(config, f'{role}_gain'),
+                        white_balance=getattr(config, f'{role}_white_balance'), hue=getattr(config, f'{role}_hue'),
                         power_line_frequency=config.power_line_frequency,
                     )
                 self._thread(self._capture, key, serial, pipeline)

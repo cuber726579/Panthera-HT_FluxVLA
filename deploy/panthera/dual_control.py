@@ -277,7 +277,7 @@ class DualControl:
         backend.send_impedance(self.leader_target, kp, kd, None)
 
 
-def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, events, errors):
+def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, events, errors, cockpit=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     memory = SharedMemory(name=name)
     state = np.ndarray((), dtype=_STATE, buffer=memory.buf)
@@ -306,6 +306,16 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
         feedback_paused, resume_mode = False, None
         home_follower = park_leader = False
         while True:
+            if cockpit and ctrl.episode and cockpit[1].value:
+                ctrl.episode = None
+                ctrl.change('HOLD', time.monotonic_ns(), 'episode_end')
+            if cockpit and transition:
+                op, ident, deadline = transition
+                interrupt = cockpit[1].value
+                if (op == 'open_gripper' and interrupt) or (op == 'home' and interrupt == 2):
+                    ctrl.change('HOLD', time.monotonic_ns(), 'episode_end')
+                    transition, settled = ('hold', ident, deadline), None
+                    home_follower = park_leader = False
             now = time.monotonic_ns()
             if now >= tick:
                 mit_human = ctrl.mit_teleop and ctrl.mode == 'HUMAN' and transition is None
@@ -332,6 +342,8 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                         if deferred:
                             op, ident, args = deferred
                             if op == 'begin_episode':
+                                if cockpit:
+                                    config.session.max_steps = ctrl.buffer.max_steps = cockpit[0].value
                                 ctrl.begin(args[0], now)
                             else:
                                 ctrl.request(args[0], now)
@@ -373,8 +385,14 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                         follower.send_mit(q_sub, vel_sub, d)
                         hardware_call = False
                     hardware_call = True
-                    ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=follower.tau[6],
-                                     home_follower=home_follower)
+                    if cockpit and ctrl.episode is None and ctrl.mode == 'HOLD':
+                        # Standby must not shadow/align the leader toward the follower.
+                        if ctrl.leader_target is None:
+                            ctrl.leader_target = lq.copy()
+                        leader.send_impedance(ctrl.leader_target, d.shadow_kp, d.shadow_kd, None)
+                    else:
+                        ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=follower.tau[6],
+                                         home_follower=home_follower)
                     hardware_call = False
                     if index == 0:
                         finished = False
@@ -470,6 +488,8 @@ def dual_control(config, dry_run, factory, leader_factory, pipe, name, lock, eve
                 if ctrl.q is None:
                     break
                 ctrl.change('HOLD', now, 'episode_end')
+                if cockpit and lq is not None:
+                    ctrl.leader_target = lq.copy()
                 if op == 'close':
                     return_to_zero, park_leader = args
                     home_follower = return_to_zero and r.return_to_zero_on_exit

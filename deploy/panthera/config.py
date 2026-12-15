@@ -184,9 +184,11 @@ class CameraConfig:
     head_exposure: int | None = None
     head_gain: int | None = None
     head_white_balance: int | None = None
+    head_hue: int | None = None
     wrist_exposure: int | None = None
     wrist_gain: int | None = None
     wrist_white_balance: int | None = None
+    wrist_hue: int | None = None
     power_line_frequency: int | None = None
     simulated: bool = False
 
@@ -222,6 +224,12 @@ class PolicyEndpointConfig:
     moe_backend: str = ''
     denoise_steps: int = 10
     kernel_backend: str = ''
+
+    def validate_precision(self):
+        if (self.model in PI05_MODELS and (self.param_dtype not in ('checkpoint', 'fp32') or self.moe_backend)
+                or self.model == 'LingBotVLAV2' and (self.param_dtype not in ('bf16', 'fp32') or self.denoise_steps != 10
+                                                   or self.moe_backend not in ('', 'torch', 'triton', 'triton_ordered'))):
+            raise ValueError('Invalid precision, denoise steps or MoE backend for the model')
 
     def validate_kernel_backend(self):
         if self.kernel_backend and (
@@ -269,6 +277,7 @@ class DeployConfig:
         policy = cls._read(path, overrides, environ).policy
         _validate_types(policy)
         policy.validate_kernel_backend()
+        policy.validate_precision()
         return policy
 
     @classmethod
@@ -345,6 +354,8 @@ class DeployConfig:
             raise ValueError('Manual camera exposure and white balance must be positive')
         if any(v is not None and v < 0 for v in (c.head_gain, c.wrist_gain)):
             raise ValueError('Manual camera gain must be nonnegative')
+        if any(v is not None and not -180 <= v <= 180 for v in (c.head_hue, c.wrist_hue)):
+            raise ValueError('Camera hue must be between -180 and 180')
         if c.power_line_frequency is not None and c.power_line_frequency not in (0, 1, 2, 3):
             raise ValueError('Invalid cameras.power_line_frequency (expected 0, 1, 2 or 3)')
         positive = [r.control_hz, r.motor_timeout_ms, r.feedback_timeout_s, r.return_zero_velocity,
@@ -391,10 +402,7 @@ class DeployConfig:
         if not (endpoint.scheme == 'ipc' and endpoint.path or
                 endpoint.scheme == 'tcp' and endpoint.hostname and endpoint.port):
             raise ValueError('Expected a TCP or IPC policy endpoint')
-        if (p.model in PI05_MODELS and (p.param_dtype not in ('checkpoint', 'fp32') or p.moe_backend)
-                or p.model == 'LingBotVLAV2' and (p.param_dtype not in ('bf16', 'fp32') or p.denoise_steps != 10
-                                                   or p.moe_backend not in ('', 'torch', 'triton', 'triton_ordered'))):
-            raise ValueError('Invalid precision, denoise steps or MoE backend for the model')
+        p.validate_precision()
         if not (p.model and p.checkpoint and self.session.instruction.strip()):
             raise ValueError('Model, checkpoint and instruction are required')
 

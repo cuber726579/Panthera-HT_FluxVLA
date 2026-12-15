@@ -1062,3 +1062,120 @@ def test_openpi_panthera_15000_rtc_kernel_parity_and_vram(seed, record_property)
         mae = np.mean(np.abs(actions - reference))
         assert cosine > .995, f'{mode} cosine similarity {cosine:.6f}'
         assert mae < .03, f'{mode} mean absolute error {mae:.6f}'
+
+
+@pytest.mark.parametrize(('flag', 'env', 'expected'), [
+    (False, '', ['first']),
+    (True, '', ['first', 'next']),
+    (False, '1', ['first', 'next']),
+])
+def test_runner_piped_episodes(monkeypatch, tmp_path, flag, env, expected):
+    from deploy.panthera import policy_client, recorder, robot, runner
+    from deploy.panthera.config import DEFAULT_CONFIG, DeployConfig
+
+    cfg = DeployConfig._read(DEFAULT_CONFIG, [], {})
+    cfg.recorder.log_root = str(tmp_path)
+    cfg.session.instruction = 'first'
+    monkeypatch.setattr(DeployConfig, 'load', lambda *_: cfg)
+    monkeypatch.setattr(sys, 'stdin', io.StringIO('next\nq\n'))
+    monkeypatch.setattr(sys, 'argv', ['runner', 'dry-run'] + (['--interactive'] if flag else []))
+    monkeypatch.setenv('FLUXVLA_INTERACTIVE', env)
+    client = Mock(action_horizon=cfg.trajectory.horizon)
+    client.warmup.return_value = []
+    arm = Mock()
+    arm.drain_events.return_value = []
+    monkeypatch.setattr(policy_client, 'PolicyClient', lambda *_: client)
+    monkeypatch.setattr(robot, 'RobotProcess', lambda *a, **kw: arm)
+    monkeypatch.setattr(recorder, 'Recorder', lambda *_: Mock())
+    monkeypatch.setattr(runner, 'Cameras', lambda *_: Mock())
+    instructions = []
+    monkeypatch.setattr(runner, 'run_episode', lambda config, *_: instructions.append(config.session.instruction))
+    runner.main()
+    assert instructions == expected
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "dagger"])
+def test_runner_cockpit_socket_episodes(monkeypatch, tmp_path, mode):
+    """Drive the runner CLI through a real Unix socket, simulated servo and RGB cameras."""
+    import base64
+    import socket
+    from deploy.panthera import runner
+    from deploy.panthera.config import DeployConfig
+    from deploy.tests.test_session import Loopback
+
+    dual_options = ['dagger.enabled=true', 'dagger.leader_simulated=true', 'dagger.trigger_backend=none'] if mode == 'dagger' else []
+    cfg = DeployConfig.load(overrides=[*dual_options,
+        'robot.simulated=true', 'cameras.simulated=true', 'robot.open_gripper_on_start=false',
+        'session.max_steps=5', 'cameras.camera_width=64', 'cameras.camera_height=48',
+        'trajectory.inference_mode=sync', 'trajectory.rtc_method=none', 'trajectory.prefill_interval=1',
+        'trajectory.execute_steps=2', 'recorder.save_observations=false', f'recorder.log_root={tmp_path}'])
+    # A short Unix path works even when pytest uses a long temporary directory name.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='fx-test-') as sockdir, closing(Loopback(cfg, on_predict=lambda _: None)), \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        path = str(Path(sockdir) / 'ctrl.sock')
+        server.bind(path)
+        server.listen()
+        server.settimeout(20)
+        monkeypatch.setattr(DeployConfig, 'load', lambda *_: cfg)
+        monkeypatch.setattr(sys, 'argv', ['runner', mode, '--control-socket', path])
+        failures = []
+
+        def station():
+            try:
+                with server.accept()[0] as peer, peer.makefile('rb') as stream:
+                    peer.settimeout(10)
+
+                    def wait(kind, predicate=lambda _: True, **fields):
+                        import time
+                        deadline = time.monotonic() + 12
+                        while time.monotonic() < deadline:
+                            line = stream.readline()
+                            assert line, 'runner disconnected'
+                            msg = json.loads(line)
+                            if msg['type'] == kind and all(msg[k] == v for k, v in fields.items()) and predicate(msg):
+                                return msg
+                        pytest.fail(f'Timeout waiting for {kind} {fields}')
+
+                    def send(command, sequence, **kwargs):
+                        peer.sendall((json.dumps(dict(command=command, sequence=sequence, **kwargs)) + '\n').encode())
+
+                    wait('phase', phase='standby', episodeIndex=0)
+                    preview = wait('preview', cursor=0, phase='standby')
+                    assert len(preview['qpos']) == len(preview['target']) == len(preview['joints']) == 7
+                    assert 'joint1.pos' in preview['joints'] and 'gripper.pos' in preview['joints']
+                    for role in ('head', 'wrist'):
+                        Image.open(io.BytesIO(base64.b64decode(preview['cameras'][role]))).verify()
+                    for index, command, park in [(1, 'end_episode', 'home'), (2, 'emergency_hold', 'hold')]:
+                        task = f'任务 {index}'
+                        send('update_task', index * 3, task=task)
+                        wait('control_ack', sequence=index * 3, ok=True, task=task)
+                        send('start_episode', index * 3 + 1, maxSteps=300)
+                        wait('phase', phase='running', episodeIndex=index)
+                        msg = wait('preview', phase='running', predicate=lambda m: m['step'] > 5 and m['latencyMs'] is not None)
+                        assert msg['latencyMs'] is not None
+                        send(command, index * 3 + 2)
+                        summary = wait('episode_finished', episodeIndex=index, parked=park, task=task)
+                        assert summary['emergency'] == (index == 2) and summary['steps'] > 5
+                        assert Path(summary['directory']).is_dir()
+                        wait('control_ack', sequence=index * 3 + 2, ok=True)
+                        wait('phase', phase='standby', episodeIndex=index)
+                    # Natural completion respects a smaller per-episode cap, including in the child.
+                    send('start_episode', 9, maxSteps=8)
+                    wait('phase', phase='homing')
+                    send('emergency_hold', 10)
+                    summary = wait('episode_finished', episodeIndex=3, emergency=True, parked='hold')
+                    assert summary['steps'] == 8
+                    wait('phase', phase='standby', episodeIndex=3)
+                    send('stop_session', 11)
+                    wait('control_ack', sequence=11, ok=True)
+            except BaseException as exc:
+                failures.append(exc)
+
+        thread = threading.Thread(target=station, daemon=True)
+        thread.start()
+        runner.main()
+        thread.join(15)
+        assert not thread.is_alive()
+        if failures:
+            raise failures[0]

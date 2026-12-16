@@ -1,0 +1,11 @@
+inference_mode: sync
+execute_steps: 15
+horizon: 50
+rtc_method: none
+rtc_delay_steps: 0
+rtc_initial_delay_s: 0.3
+rtc_margin_steps: 2
+rtc_decay_steps: 8
+rtc_guidance_weight: 5
+rtc_use_vjp: false
+prefill_interval: 1

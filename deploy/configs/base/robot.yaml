@@ -1,0 +1,49 @@
+type: panthera
+simulated: false
+control_hz: 30
+control_mode: pos_vel
+servo_hz: 180
+feedback_timeout_s: 0.5
+
+motion:
+  command_velocity: 0.3
+  command_acceleration: 1.5
+  action_smoothing: acceleration
+  max_joint_step: 0.04
+  max_target_jump: 1.75
+  max_tracking_error: 0.35
+
+homing:
+  on_exit: true
+  velocity: 0.3
+  timeout_s: 45
+  tolerance: 0.03
+
+gripper:
+  closed: 0.0
+  open: 1.6
+  open_on_start: true
+  max_step: 0.05
+
+calibration:
+  joint_signs: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  joint_offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+mit:
+  kp: [10.0, 21.0, 21.0, 16.0, 13.0, 2.0]
+  kd: [1.0, 2.0, 2.0, 0.9, 0.8, 0.15]
+  gripper_kp: 4.0
+  gripper_kd: 0.4
+  gripper_torque: 0.5
+  gravity_torque_limit: [15.0, 30.0, 30.0, 15.0, 5.0, 5.0]
+  friction_coulomb: [0.04, 0.01, 0.12, 0.01, 0.04, 0.04]
+  friction_viscous: [0.01, 0.01, 0.05, 0.01, 0.02, 0.02]
+  friction_vel_threshold: 0.06
+
+driver:
+  sdk_root: ${ROOT}/../Panthera-HT_SDK
+  robot_config: ${SDK_ROOT}/panthera_python/robot_param/Follower.yaml
+  motor_timeout_ms: 500
+  max_torque: [21.0, 36.0, 36.0, 21.0, 10.0, 10.0]
+  gripper_torque: 0.5
+  gripper_velocity: 0.5

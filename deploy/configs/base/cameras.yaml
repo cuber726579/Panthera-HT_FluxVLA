@@ -1,0 +1,28 @@
+streams:
+  cam_high:
+    backend: realsense
+    width: 640
+    height: 480
+    fps: 30
+    timeout_ms: 1000
+    warmup_frames: 15
+    serial: 'YOUR_HEAD_CAMERA_SERIAL'
+    exposure: null
+    gain: null
+    white_balance: null
+    power_line_frequency: null
+  cam_left_wrist:
+    backend: realsense
+    width: 640
+    height: 480
+    fps: 30
+    timeout_ms: 1000
+    warmup_frames: 15
+    serial: 'YOUR_WRIST_CAMERA_SERIAL'
+    exposure: null
+    gain: null
+    white_balance: null
+    power_line_frequency: null
+max_skew_s: 0.08
+max_age_s: 0.25
+simulated: false

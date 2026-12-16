@@ -1,0 +1,38 @@
+# Model template: PI0.5 asynchronous RTC kernel inference (IPC + MXFP8).
+# Copy to deploy/configs/local/<name>.yaml and fill in machine-specific paths and camera serials.
+robot:
+  base: ../base/robot.yaml
+  homing:
+    tolerance: 0.08
+
+cameras:
+  base: ../base/cameras.yaml
+  # Override camera serials and optional manual exposure/gain/white_balance in local/:
+  # streams:
+  #   cam_high: {serial: 'YOUR_HEAD_CAMERA_SERIAL', exposure: 160, gain: 48, white_balance: 6500, power_line_frequency: 1}
+  #   cam_left_wrist: {serial: 'YOUR_WRIST_CAMERA_SERIAL', exposure: 20000, gain: 18, white_balance: 5400, power_line_frequency: 1}
+
+trajectory:
+  base: ../base/trajectory.yaml
+  inference_mode: async
+  rtc_method: prefix
+  rtc_initial_delay_s: 0.06
+
+policy:
+  base: ../base/policy.yaml
+  endpoint: ipc:///tmp/panthera_pi05.sock
+  model: PI05FlowMatchingRTCInference
+  model_config: ${ROOT}/configs/pi05/pi05_paligemma_panthera_rtc_kernel_inference.py
+  checkpoint: path/to/pi05_checkpoint/model.safetensors
+  statistics: path/to/dataset_statistics.json
+  tokenizer_root: path/to/pi05_tokenizer
+  kernel_backend: mxfp8
+
+recorder:
+  log_root: ${ROOT}/deploy/runs/pi05
+
+session:
+  instruction: Pick the white cylindrical bottle up and set it onto the pad
+  state_source: previous-target
+  seed: 7
+  max_steps: 1000

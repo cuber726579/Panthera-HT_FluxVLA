@@ -23,6 +23,12 @@ def inproc_transport(remap=False):
     stack.callback(native.term)
 
     class Context:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.term()
+
         def socket(self, *args, **kwargs):
             return native.socket(*args, **kwargs)
 

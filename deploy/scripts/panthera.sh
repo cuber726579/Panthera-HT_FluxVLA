@@ -28,12 +28,12 @@ case "$cmd" in
     serve)
         setup_logging "$@"
         shift
-        exec "${FLUXVLA_PYTHON:-$(default_python fluxvla)}" -m deploy.panthera.serve "$@" ;;
+        exec "${FLUXVLA_PYTHON:-$(default_python fluxvla)}" -m deploy.core.serve "$@" ;;
     check|dry-run|rollout|teleop|dagger)
         setup_logging "$@"
-        exec "${PANTHERA_PYTHON:-$(default_python panthera)}" -m deploy.panthera.runner "$@" ;;
+        exec "${PANTHERA_PYTHON:-$(default_python panthera)}" -m deploy.core.runner "$@" ;;
     -h|--help)
-        exec "${PANTHERA_PYTHON:-$(default_python panthera)}" -m deploy.panthera.runner "$@" ;;
+        exec "${PANTHERA_PYTHON:-$(default_python panthera)}" -m deploy.core.runner "$@" ;;
     *)
         echo "Usage: $0 {serve|check|dry-run|rollout|teleop|dagger} [--config profile.yaml] [--set section.key=val]" >&2
         exit 2 ;;

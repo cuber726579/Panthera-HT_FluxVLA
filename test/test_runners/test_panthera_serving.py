@@ -18,8 +18,8 @@ import torch
 import zmq
 from PIL import Image
 
-from deploy.panthera.config import PolicyEndpointConfig
-from deploy.panthera.policy_client import PolicyClient, _array
+from deploy.core.config import PolicyEndpointConfig
+from deploy.core.policy_client import PolicyClient, _array
 from deploy.tests.loopback import inproc_transport, tcp_available
 
 if not torch.cuda.is_available():
@@ -903,7 +903,7 @@ def test_full_checkpoint_fixed_seed_parity(profile, monkeypatch):
     """Keep the pre-migration prediction recipe as a reference for GPU acceptance."""
     from pathlib import Path
     from mmengine import Config
-    from deploy.panthera.config import DEFAULT_CONFIG, DeployConfig
+    from deploy.core.config import DEFAULT_CONFIG, DeployConfig
     from fluxvla.engines.runners.serving.policy import build_policy
 
     cfg = DeployConfig.load(DEFAULT_CONFIG.parent / profile)
@@ -990,7 +990,7 @@ def _compare_checkpoint_predictions(policy, cfg, pi05):
 @pytest.mark.parametrize('seed', [pytest.param(7, id='openpi_15000')])
 def test_openpi_panthera_15000_rtc_kernel_parity_and_vram(seed, record_property):
     from mmengine import Config
-    from deploy.panthera.config import ROOT
+    from deploy.core.config import ROOT
     from fluxvla.engines.runners.serving.policy import build_policy
 
     ckpt = ROOT / 'checkpoints/openpi_panthera_15000/model.safetensors'

@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 456" width="1120" height="456" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif'>
+  <rect x="0" y="0" width="1120" height="456" rx="16" fill="#0f1115" stroke="#2c323f" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1118" height="56" rx="15" fill="#161920"/>
+  <line x1="0" y1="56" x2="1120" y2="56" stroke="#2c323f" stroke-width="1"/>
+  <text x="20" y="25" font-size="15" font-weight="700" fill="#f1f5f9">Config 三层继承（base / model / local）与完全展开落盘流程图</text>
+  <text x="20" y="45" font-size="12" fill="#94a3b8">每段独立声明 base，加载期深度合并并剥离 base，落盘 parameters.json 保证自包含可复现</text>
+  
+  <g transform="translate(0, 60)">
+
+    <defs>
+      <marker id="cfg-arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#a78bfa"/>
+      </marker>
+      <marker id="cfg-arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#60a5fa"/>
+      </marker>
+      <marker id="cfg-arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399"/>
+      </marker>
+      <marker id="cfg-arr-o" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b"/>
+      </marker>
+    </defs>
+
+    <!-- Priority bar at bottom -->
+    <rect x="14" y="330" width="1092" height="44" rx="10" fill="#161920" stroke="#2c323f" stroke-width="1.2"/>
+    <text x="30" y="357" font-size="12" font-weight="700" fill="#f1f5f9">覆盖优先级（低 → 高）：</text>
+    <rect x="180" y="340" width="132" height="24" rx="12" fill="#1c2028" stroke="#2c323f"/>
+    <text x="246" y="356" text-anchor="middle" font-size="11.5" fill="#94a3b8">1. Dataclass 默认值</text>
+    <text x="322" y="356" font-size="12" fill="#64748b">→</text>
+    <rect x="336" y="340" width="144" height="24" rx="12" fill="#1c2028" stroke="#60a5fa"/>
+    <text x="408" y="356" text-anchor="middle" font-size="11.5" fill="#60a5fa">2. base/*.yaml 基座</text>
+    <text x="490" y="356" font-size="12" fill="#64748b">→</text>
+    <rect x="504" y="340" width="176" height="24" rx="12" fill="#1c2028" stroke="#a78bfa"/>
+    <text x="592" y="356" text-anchor="middle" font-size="11.5" fill="#a78bfa">3. model / local 局部覆盖</text>
+    <text x="690" y="356" font-size="12" fill="#64748b">→</text>
+    <rect x="704" y="340" width="134" height="24" rx="12" fill="#1c2028" stroke="#f59e0b"/>
+    <text x="771" y="356" text-anchor="middle" font-size="11.5" fill="#f59e0b">4. 环境变量 ENV</text>
+    <text x="848" y="356" font-size="12" fill="#64748b">→</text>
+    <rect x="862" y="340" width="228" height="24" rx="12" fill="#1c2028" stroke="#34d399"/>
+    <text x="976" y="356" text-anchor="middle" font-size="11.5" font-weight="600" fill="#34d399">5. CLI --set（支持切 base）</text>
+
+    <!-- Column 1: base/ -->
+    <rect x="14" y="12" width="184" height="304" rx="12" fill="#1b232f" stroke="#436693" stroke-width="1.3"/>
+    <text x="26" y="36" font-size="13" font-weight="700" fill="#60a5fa">configs/base/</text>
+    <text x="26" y="54" font-size="11.5" fill="#94a3b8">入 Git · 跨机器通用基座</text>
+
+    <rect x="24" y="68" width="164" height="38" rx="7" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1"/>
+    <text x="34" y="85" font-size="12" font-weight="700" fill="#f1f5f9">robot.yaml</text>
+    <text x="34" y="100" font-size="10.8" fill="#94a3b8">motion/homing/mit/driver</text>
+
+    <rect x="24" y="114" width="164" height="38" rx="7" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1"/>
+    <text x="34" y="131" font-size="12" font-weight="700" fill="#f1f5f9">cameras.yaml</text>
+    <text x="34" y="146" font-size="10.8" fill="#94a3b8">streams + 占位序列号</text>
+
+    <rect x="24" y="160" width="164" height="38" rx="7" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1"/>
+    <text x="34" y="177" font-size="12" font-weight="700" fill="#f1f5f9">trajectory.yaml</text>
+    <text x="34" y="192" font-size="10.8" fill="#94a3b8">horizon / execute / RTC</text>
+
+    <rect x="24" y="206" width="164" height="38" rx="7" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1"/>
+    <text x="34" y="223" font-size="12" font-weight="700" fill="#f1f5f9">policy.yaml</text>
+    <text x="34" y="238" font-size="10.8" fill="#94a3b8">endpoint / timeout / dtype</text>
+
+    <rect x="24" y="252" width="164" height="38" rx="7" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1"/>
+    <text x="34" y="269" font-size="12" font-weight="700" fill="#f1f5f9">dagger.yaml</text>
+    <text x="34" y="284" font-size="10.8" fill="#94a3b8">leader/shadow/align/teleop</text>
+
+    <!-- Arrow base -> model/local -->
+    <line x1="198" y1="164" x2="244" y2="164" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#cfg-arr-b)"/>
+    <rect x="200" y="128" width="42" height="22" rx="6" fill="#1c2028" stroke="#60a5fa"/>
+    <text x="221" y="143" text-anchor="middle" font-size="11" font-weight="600" fill="#60a5fa">base</text>
+
+    <!-- Column 2: model/ & local/ -->
+    <rect x="248" y="12" width="236" height="142" rx="12" fill="#20212f" stroke="#635a93" stroke-width="1.3"/>
+    <text x="262" y="36" font-size="13" font-weight="700" fill="#a78bfa">configs/model/（模板 · 入 Git）</text>
+    <text x="262" y="56" font-size="11.2" fill="#94a3b8">pi05_{sync,async,async_kernel,dagger}</text>
+    <text x="262" y="73" font-size="11.2" fill="#94a3b8">lingbot_v2_{sync,async}.yaml</text>
+    <rect x="262" y="84" width="208" height="58" rx="7" fill="#1c2028" stroke="#2c323f"/>
+    <text x="272" y="102" font-size="10.5" fill="#a78bfa">robot: {base: ../base/robot.yaml, ...}</text>
+    <text x="272" y="118" font-size="10.5" fill="#94a3b8">checkpoint: path/to/checkpoint</text>
+    <text x="272" y="134" font-size="10.5" fill="#94a3b8">仅覆写模型推荐项，无本机路径</text>
+
+    <!-- Down arrow: cp template -> local -->
+    <line x1="366" y1="154" x2="366" y2="180" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#cfg-arr-p)"/>
+    <rect x="304" y="158" width="124" height="18" rx="9" fill="#1c2028" stroke="#a78bfa"/>
+    <text x="366" y="171" text-anchor="middle" font-size="10.5" fill="#a78bfa">复制模板并填本机参数</text>
+
+    <rect x="248" y="182" width="236" height="134" rx="12" fill="#28241e" stroke="#8c6626" stroke-width="1.3"/>
+    <text x="262" y="206" font-size="13" font-weight="700" fill="#f59e0b">configs/local/（.gitignore）</text>
+    <text x="262" y="224" font-size="11.2" fill="#94a3b8">机器专属实例 · 仅 .gitkeep 入库</text>
+    <rect x="262" y="236" width="208" height="66" rx="7" fill="#1c2028" stroke="#2c323f"/>
+    <text x="272" y="254" font-size="10.8" fill="#f59e0b">• 保留同级 base: ../base/*.yaml</text>
+    <text x="272" y="271" font-size="10.8" fill="#e2e8f0">• 填入本机权重 / 相机序列号 / 曝光</text>
+    <text x="272" y="288" font-size="10.8" fill="#94a3b8">+ 叠加 ENV 与 --set 命令行覆写</text>
+
+    <!-- Arrow model/local -> engine -->
+    <line x1="484" y1="164" x2="520" y2="164" stroke="#f59e0b" stroke-width="2" marker-end="url(#cfg-arr-o)"/>
+
+    <!-- Column 3: core/config.py Engine -->
+    <rect x="524" y="12" width="320" height="304" rx="12" fill="#1a212d" stroke="#60a5fa" stroke-width="1.4"/>
+    <text x="540" y="36" font-size="13" font-weight="700" fill="#60a5fa">core/config.py 展开与校验引擎</text>
+    <text x="540" y="54" font-size="11.5" fill="#94a3b8">DeployConfig.load() / load_policy()</text>
+
+    <!-- Step 1 -->
+    <rect x="538" y="66" width="292" height="52" rx="8" fill="#1c2028" stroke="#a78bfa" stroke-width="1.2"/>
+    <text x="550" y="85" font-size="12" font-weight="700" fill="#f1f5f9">① _resolve_section() 按段递归展开</text>
+    <text x="550" y="104" font-size="10.8" fill="#94a3b8">相对目录解析 base · 循环检测 · pop('base')</text>
+
+    <line x1="684" y1="118" x2="684" y2="132" stroke="#60a5fa" stroke-width="1.5" marker-end="url(#cfg-arr-b)"/>
+
+    <!-- Step 2 -->
+    <rect x="538" y="134" width="292" height="52" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.2"/>
+    <text x="550" y="153" font-size="12" font-weight="700" fill="#f1f5f9">② _deep_merge() + 路径变量展开</text>
+    <text x="550" y="172" font-size="10.8" fill="#94a3b8">嵌套 dict 合并 · 列表覆盖 · 展开 ROOT/SDK</text>
+
+    <line x1="684" y1="186" x2="684" y2="200" stroke="#60a5fa" stroke-width="1.5" marker-end="url(#cfg-arr-b)"/>
+
+    <!-- Step 3 -->
+    <rect x="538" y="202" width="292" height="50" rx="8" fill="#1c2028" stroke="#34d399" stroke-width="1.2"/>
+    <text x="550" y="221" font-size="12" font-weight="700" fill="#f1f5f9">③ 三大 Registry 委托校验</text>
+    <text x="550" y="240" font-size="10.8" fill="#94a3b8">PolicyRegistry · CameraRegistry · RobotRegistry</text>
+
+    <line x1="684" y1="252" x2="684" y2="266" stroke="#34d399" stroke-width="1.5" marker-end="url(#cfg-arr-g)"/>
+
+    <!-- Step 4 -->
+    <rect x="538" y="268" width="292" height="36" rx="8" fill="#1f3938" stroke="#34d399" stroke-width="1.2"/>
+    <text x="684" y="290" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">✓ _check_resolved() 断言零 base / 零 _options</text>
+
+    <!-- Arrows engine -> outputs -->
+    <line x1="844" y1="108" x2="880" y2="108" stroke="#34d399" stroke-width="1.8" marker-end="url(#cfg-arr-g)"/>
+    <line x1="844" y1="242" x2="880" y2="242" stroke="#34d399" stroke-width="1.8" marker-end="url(#cfg-arr-g)"/>
+
+    <!-- Column 4: Outputs -->
+    <rect x="884" y="12" width="222" height="148" rx="12" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3"/>
+    <text x="898" y="36" font-size="13" font-weight="700" fill="#60a5fa">运行时 DeployConfig</text>
+    <text x="898" y="56" font-size="11.2" fill="#94a3b8">强类型分组 Dataclass</text>
+    <text x="898" y="78" font-size="11.2" fill="#e2e8f0">• robot (motion/homing/mit/driver)</text>
+    <text x="898" y="97" font-size="11.2" fill="#e2e8f0">• cameras (N 路平铺 StreamConfig)</text>
+    <text x="898" y="116" font-size="11.2" fill="#e2e8f0">• trajectory / policy / recorder</text>
+    <text x="898" y="135" font-size="11.2" fill="#e2e8f0">• session / dagger (双臂分组)</text>
+
+    <rect x="884" y="174" width="222" height="142" rx="12" fill="#1e3233" stroke="#34d399" stroke-width="1.4"/>
+    <text x="898" y="198" font-size="13" font-weight="700" fill="#34d399">落盘 parameters.json</text>
+    <text x="898" y="218" font-size="11.2" fill="#94a3b8">Recorder.to_dict() 静态快照</text>
+    <text x="898" y="240" font-size="11.2" fill="#e2e8f0">✓ 全部字段完全展开</text>
+    <text x="898" y="260" font-size="11.2" fill="#34d399" font-weight="600">✓ 绝不含任何 base 键</text>
+    <text x="898" y="280" font-size="11.2" fill="#e2e8f0">✓ 附带 spec / joint_limits / fps</text>
+    <text x="898" y="300" font-size="11.2" fill="#94a3b8">→ from_parameters() 无损复现</text>
+
+  </g>
+</svg>

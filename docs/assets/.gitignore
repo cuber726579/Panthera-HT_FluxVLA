@@ -1,0 +1,2 @@
+# Track standalone documentation SVG diagrams despite root *.svg ignore rule.
+!*.svg

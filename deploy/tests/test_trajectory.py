@@ -1,23 +1,21 @@
 from dataclasses import replace
-from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
-from deploy.panthera.config import RobotConfig
-from deploy.panthera.trajectory import (DelayBudget, JointMapping, SafetyProjector, TrajectoryBuffer,
+from deploy.core.config import CalibrationConfig, GripperConfig, HomingConfig, MotionConfig, RobotConfig
+from deploy.core.trajectory import (DelayBudget, JointMapping, SafetyProjector, TrajectoryBuffer,
                                acceleration_step, guard_target)
 
 def arguments():
-    return SimpleNamespace(joint_signs=[1, -1, 1, 1, -1, 1],
-                           joint_offsets=[0, .2, 0, 0, .1, 0],
-                           gripper_closed=0., gripper_open=1.6,
-                           max_joint_step=.04, command_velocity=.3, control_hz=30,
-                           max_target_jump=.75, max_tracking_error=.35,
-                           max_gripper_step=.05, feedback_timeout_s=.05, motor_timeout_ms=500,
-                           return_to_zero_on_exit=0, return_zero_velocity=.3,
-                           return_zero_timeout_s=45., return_zero_tolerance=.03,
-                           mode='dry-run')
+    return RobotConfig(
+        control_hz=30,
+        feedback_timeout_s=.05,
+        motion=MotionConfig(max_joint_step=.04, command_velocity=.3, max_target_jump=.75, max_tracking_error=.35),
+        homing=HomingConfig(on_exit=False, velocity=.3, timeout_s=45., tolerance=.03),
+        gripper=GripperConfig(closed=0., open=1.6, max_step=.05),
+        calibration=CalibrationConfig(joint_signs=[1, -1, 1, 1, -1, 1], joint_offsets=[0, .2, 0, 0, .1, 0]),
+    )
 
 
 class MappingAndLimits(unittest.TestCase):
@@ -56,7 +54,7 @@ class MappingAndLimits(unittest.TestCase):
             self.guard(np.array([.5] + [0] * 6), previous=previous)
 
     def test_calibration_validation(self):
-        self.args.joint_signs[0] = 0
+        self.args.calibration.joint_signs[0] = 0
         with self.assertRaises(ValueError):
             JointMapping(self.args)
 
@@ -91,7 +89,9 @@ class Projection(unittest.TestCase):
 
 class Timeline(unittest.TestCase):
     def setUp(self):
-        r = replace(RobotConfig(), joint_offsets=[.123456789]*6, gripper_open=1.69)
+        base = RobotConfig()
+        r = replace(base, calibration=replace(base.calibration, joint_offsets=[.123456789]*6),
+                    gripper=replace(base.gripper, open=1.69))
         self.mapping = JointMapping(r)
         self.safety = SafetyProjector(r, [-2]*6, [2]*6)
         self.now = 0
@@ -196,7 +196,7 @@ class Timeline(unittest.TestCase):
 
     def test_early_trigger_warns_once(self):
         budget = DelayBudget(30, fixed_steps=28, horizon=50)
-        with self.assertLogs('deploy.panthera.trajectory', level='WARNING') as logs:
+        with self.assertLogs('deploy.core.trajectory', level='WARNING') as logs:
             for _ in range(3):
                 self.assertEqual(budget.trigger_after(25), 21)
         self.assertEqual(len(logs.output), 1)
@@ -212,7 +212,7 @@ class Timeline(unittest.TestCase):
 
 class SubtickScheduler(unittest.TestCase):
     def test_advance_tick_stays_phase_locked_under_subtick_jitter(self):
-        from deploy.panthera.robot import _advance_tick
+        from deploy.control.loop import _advance_tick
 
         period = round(1e9 / 30)
         divisor = 6
@@ -232,7 +232,7 @@ class SubtickScheduler(unittest.TestCase):
             self.assertEqual(tick, major)
 
     def test_advance_tick_skips_stale_subticks_on_major_overrun(self):
-        from deploy.panthera.robot import _advance_tick
+        from deploy.control.loop import _advance_tick
 
         period = round(1e9 / 30)
         t0 = 1_000_000_000

@@ -14,10 +14,11 @@ import pytest
 import zmq
 
 from deploy.tests.loopback import inproc_transport, server_endpoint, tcp_available
-from deploy.panthera.config import DeployConfig
-from deploy.panthera.policy_client import PolicyClient, _decode_array, local_endpoint
-from deploy.panthera.runner import run, run_episode
-from deploy.panthera.trajectory import DelayBudget
+from deploy.core.config import DeployConfig
+from deploy.core.policy_client import PolicyClient, _decode_array, local_endpoint
+from deploy.core.runner import RolloutHook, run, run_episode
+from deploy.core.scheduler import InferenceScheduler, _rtc_request
+from deploy.core.trajectory import DelayBudget
 
 
 class Loopback:
@@ -141,11 +142,12 @@ def test_runner_polls_to_reply_or_exact_reservation_boundary(boundary_ns):
             return dict(request_id=1, actions=np.zeros((1, 7)), rtc_method='none')
 
     client.poll.side_effect = poll
-    with patch('deploy.panthera.runner.time') as clock:
-        clock.monotonic_ns.side_effect = lambda: now_ns
-        clock.monotonic.side_effect = lambda: now_ns * 1e-9
-        run_episode(cfg, robot, cameras, client, recorder, budget)
-        clock.sleep.assert_not_called()
+    clock = Mock()
+    clock.monotonic_ns.side_effect = lambda: now_ns
+    clock.monotonic.side_effect = lambda: now_ns * 1e-9
+    run_episode(cfg, robot, cameras, client, recorder, InferenceScheduler(cfg, budget, clock),
+                RolloutHook(cfg), clock=clock)
+    clock.sleep.assert_not_called()
     if boundary_ns is None:
         assert waits == pytest.approx([.005, .005])
         robot.submit.assert_called_once()
@@ -180,7 +182,7 @@ def test_episode_prefill_interval_and_recovery(failure):
         replies[2] = TimeoutError() if failure == 'timeout' else None
         robot.submit.return_value = True
     client.poll.side_effect = replies
-    run_episode(cfg, robot, cameras, client, recorder, budget)
+    run_episode(cfg, robot, cameras, client, recorder, InferenceScheduler(cfg, budget), RolloutHook(cfg))
     assert [c.kwargs['reuse_prefill'] for c in client.submit.call_args_list] == expected
     for event in ('inference_request', 'prediction'):
         assert [c.kwargs['reuse_prefill'] for c in recorder.event.call_args_list
@@ -204,8 +206,10 @@ def test_warmup_captures_decode_only_before_measuring():
                                                   ('prefix', False)])
 def test_session_dry_run(tmp_path, method, return_to_zero):
     cfg = DeployConfig.load(overrides=['robot.simulated=true', 'cameras.simulated=true',
-        f'robot.return_to_zero_on_exit={int(return_to_zero)}',
-        'cameras.camera_width=32', 'cameras.camera_height=24', 'cameras.camera_warmup_frames=1',
+        f'robot.homing.on_exit={int(return_to_zero)}',
+        'cameras.streams.cam_high.width=32', 'cameras.streams.cam_left_wrist.width=32',
+        'cameras.streams.cam_high.height=24', 'cameras.streams.cam_left_wrist.height=24',
+        'cameras.streams.cam_high.warmup_frames=1', 'cameras.streams.cam_left_wrist.warmup_frames=1',
         'trajectory.rtc_initial_delay_s=0.04', 'trajectory.execute_steps=3', 'trajectory.horizon=14',
         f'trajectory.rtc_method={method}', 'session.max_steps=23', f'recorder.log_root={tmp_path}'])
     if method == 'none':
@@ -242,8 +246,6 @@ def test_session_dry_run(tmp_path, method, return_to_zero):
 @pytest.mark.parametrize('method,vjp', [('none', False), ('prefix', False),
                                         ('guidance', False), ('guidance', True)])
 def test_warmup_budget_excludes_first_request_on_each_path(method, vjp):
-    from deploy.panthera.runner import _rtc_request
-
     cfg = DeployConfig.load(overrides=['trajectory.rtc_initial_delay_s=0.55', f'trajectory.rtc_method={method}',
                                        f'trajectory.rtc_use_vjp={int(vjp)}'])
     now = 0.
@@ -261,7 +263,7 @@ def test_warmup_budget_excludes_first_request_on_each_path(method, vjp):
         try:
             actions = np.zeros((50, 7), dtype=np.float32)
             rtc = _rtc_request(cfg.trajectory, actions, 10)
-            with patch('deploy.panthera.policy_client.time') as clock:
+            with patch('deploy.core.policy_client.time') as clock:
                 clock.monotonic.side_effect = lambda: now
                 samples = client.warmup({'qpos': actions[0]}, runs=2, rtc=rtc)
         finally:
@@ -287,7 +289,7 @@ def test_warmup_budget_excludes_first_request_on_each_path(method, vjp):
 @pytest.mark.parametrize('return_home,exit_input', [(True, 'q'), (False, 'quit'),
                                                      (True, KeyboardInterrupt), (False, EOFError)])
 def test_interactive_resets_before_operator_prompt(return_home, exit_input):
-    cfg = DeployConfig.load(overrides=[f'robot.return_to_zero_on_exit={int(return_home)}'])
+    cfg = DeployConfig.load(overrides=[f'robot.homing.on_exit={int(return_home)}'])
     original = cfg.session.instruction
     events = []
     answers = iter(['', 'new instruction', exit_input])
@@ -304,9 +306,9 @@ def test_interactive_resets_before_operator_prompt(return_home, exit_input):
             raise answer
         return answer
 
-    with patch('deploy.panthera.runner.run_episode', side_effect=episode), patch('deploy.panthera.policy_client.PolicyClient') as client, \
-            patch('deploy.panthera.runner.Cameras'), patch('deploy.panthera.robot.RobotProcess') as robot, \
-            patch('deploy.panthera.recorder.Recorder') as recorder, patch('builtins.input', side_effect=prompt):
+    with patch('deploy.core.runner.run_episode', side_effect=episode), patch('deploy.core.runner.PolicyClient') as client, \
+            patch('deploy.core.runner.CameraHub'), patch('deploy.core.runner.RobotProcess') as robot, \
+            patch('deploy.core.runner.Recorder') as recorder, patch('builtins.input', side_effect=prompt):
         client.return_value.action_horizon = cfg.trajectory.horizon
         client.return_value.cancel_pending.side_effect = lambda: events.append('cancel')
         robot.return_value.home.side_effect = lambda: events.append('home')
@@ -377,9 +379,11 @@ def test_remote_checkpoint_identity_over_loopback(client_path, server_path, acce
 def test_open_gripper_on_start_sets_initial_policy_qpos(tmp_path, open_on_start):
     cfg = DeployConfig.load(overrides=[
         'robot.simulated=true', 'cameras.simulated=true',
-        f'robot.open_gripper_on_start={str(open_on_start).lower()}',
-        'robot.return_to_zero_on_exit=false',
-        'cameras.camera_width=32', 'cameras.camera_height=24', 'cameras.camera_warmup_frames=1',
+        f'robot.gripper.open_on_start={str(open_on_start).lower()}',
+        'robot.homing.on_exit=false',
+        'cameras.streams.cam_high.width=32', 'cameras.streams.cam_left_wrist.width=32',
+        'cameras.streams.cam_high.height=24', 'cameras.streams.cam_left_wrist.height=24',
+        'cameras.streams.cam_high.warmup_frames=1', 'cameras.streams.cam_left_wrist.warmup_frames=1',
         'trajectory.inference_mode=sync', 'trajectory.rtc_method=none',
         'trajectory.execute_steps=3', 'trajectory.horizon=14',
         'session.max_steps=4', f'recorder.log_root={tmp_path}',
@@ -396,11 +400,14 @@ def test_open_gripper_on_start_sets_initial_policy_qpos(tmp_path, open_on_start)
 
 
 def test_interactive_opens_gripper_after_prompt_and_before_episode():
-    cfg = DeployConfig.load(overrides=['robot.return_to_zero_on_exit=true'])
+    cfg = DeployConfig.load(overrides=['robot.homing.on_exit=true'])
     events = []
     answers = iter(['', 'q'])
 
-    with patch('deploy.panthera.runner.run_episode', side_effect=lambda *a: events.append('episode')),             patch('deploy.panthera.policy_client.PolicyClient') as client,             patch('deploy.panthera.runner.Cameras'), patch('deploy.panthera.robot.RobotProcess') as robot,             patch('deploy.panthera.recorder.Recorder'),             patch('builtins.input', side_effect=lambda _: (events.append('prompt'), next(answers))[1]):
+    with patch('deploy.core.runner.run_episode', side_effect=lambda *a: events.append('episode')), \
+            patch('deploy.core.runner.PolicyClient') as client, patch('deploy.core.runner.CameraHub'), \
+            patch('deploy.core.runner.RobotProcess') as robot, patch('deploy.core.runner.Recorder'), \
+            patch('builtins.input', side_effect=lambda _: (events.append('prompt'), next(answers))[1]):
         client.return_value.action_horizon = cfg.trajectory.horizon
         robot.return_value.open_gripper.side_effect = lambda: events.append('open_gripper')
         robot.return_value.home.side_effect = lambda: events.append('home')

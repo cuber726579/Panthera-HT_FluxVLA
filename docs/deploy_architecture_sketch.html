@@ -1,0 +1,1328 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>deploy/ 模块化架构草图</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0f1115;
+      --content: #161920;
+      --card: #1c2028;
+      --border: #2c323f;
+      --card-border: #2c323f;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --code-foreground: #e2e8f0;
+      --primary: #a78bfa;
+      --primary-foreground: #0f1115;
+      --success: #34d399;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --chart-1: #60a5fa;
+      --chart-2: #f59e0b;
+      --chart-3: #34d399;
+      --chart-4: #c084fc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --background: #f8fafc;
+        --content: #f1f5f9;
+        --card: #ffffff;
+        --border: #cbd5e1;
+        --card-border: #e2e8f0;
+        --foreground: #0f172a;
+        --muted-foreground: #475569;
+        --code-foreground: #1e293b;
+        --primary: #7c3aed;
+        --primary-foreground: #ffffff;
+        --success: #059669;
+        --warning: #d97706;
+        --error: #dc2626;
+        --chart-1: #2563eb;
+        --chart-2: #d97706;
+        --chart-3: #059669;
+        --chart-4: #9333ea;
+      }
+    }
+    .tint-primary { background: color-mix(in srgb, var(--primary) 12%, var(--card)); border-color: color-mix(in srgb, var(--primary) 45%, var(--border)); }
+    .tint-success { background: color-mix(in srgb, var(--success) 12%, var(--card)); border-color: color-mix(in srgb, var(--success) 45%, var(--border)); }
+    .tint-warning { background: color-mix(in srgb, var(--warning) 12%, var(--card)); border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+    .tint-error   { background: color-mix(in srgb, var(--error) 12%, var(--card));   border-color: color-mix(in srgb, var(--error) 45%, var(--border)); }
+
+    .arch-node { cursor: pointer; }
+    .arch-node rect.node-bg { transition: stroke-width 120ms ease, filter 120ms ease; }
+    .arch-node:hover rect.node-bg { stroke-width: 2.2; filter: brightness(1.07); }
+    .arch-node.selected rect.node-bg { stroke-width: 2.6; stroke: var(--primary) !important; }
+    .tab-btn { transition: all 140ms ease; }
+    .tab-btn[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .scenario-btn[aria-pressed="true"] {
+      background: color-mix(in srgb, var(--primary) 16%, var(--card));
+      border-color: var(--primary);
+      color: var(--foreground);
+    }
+    pre.code-box {
+      background: var(--content);
+      color: var(--code-foreground);
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-7xl mx-auto px-4 py-5 space-y-4 min-w-0">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="space-y-1 min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-lg font-semibold tracking-tight m-0">deploy/ 模块化架构草图</h1>
+          <span class="text-xs font-medium px-2.5 py-0.5 rounded-full border tint-success text-[var(--success)]">
+            仅限 deploy/ 内部 · 不改动 FluxVLA
+          </span>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] m-0">
+          每个模块内含功能草图/图标，所有跨模块与跨进程连线均标注传递的数据形态（单帧 RGB / Action Chunk / 单步指令 / 状态快照）
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)] shrink-0">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-full bg-[var(--success)]"></span>单帧 RGB
+        </span>
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-full bg-[var(--chart-1)]"></span>Action Chunk (H×D)
+        </span>
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-full bg-[var(--chart-2)]"></span>单步指令 / 状态 qpos
+        </span>
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+          <span class="w-2.5 h-2.5 rounded-full bg-[var(--primary)]"></span>配置 / RPC / execv
+        </span>
+      </div>
+    </header>
+
+    <!-- Tabs -->
+    <nav class="flex gap-2 overflow-x-auto whitespace-nowrap pb-1" role="tablist">
+      <button class="tab-btn text-xs font-medium px-3.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer"
+              role="tab" aria-selected="true" data-tab="layers">
+        1. 目标分层架构（含模块图示 &amp; 数据流）
+      </button>
+      <button class="tab-btn text-xs font-medium px-3.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer"
+              role="tab" aria-selected="false" data-tab="runtime">
+        2. 三进程运行时数据流（单帧 / Action / 伺服）
+      </button>
+      <button class="tab-btn text-xs font-medium px-3.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer"
+              role="tab" aria-selected="false" data-tab="compare">
+        3. 重构前后对比（痛点消除）
+      </button>
+      <button class="tab-btn text-xs font-medium px-3.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer"
+              role="tab" aria-selected="false" data-tab="extend">
+        4. 多模型 / 多机型 / 多相机接入模拟
+      </button>
+    </nav>
+
+    <!-- ================= TAB 1: TARGET ARCHITECTURE ================= -->
+    <section id="panel-layers" class="tab-panel grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+      <div class="xl:col-span-9 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold m-0">分层模块与信息流图（点击模块查看详情）</h2>
+          <span class="text-xs text-[var(--muted-foreground)]">箭头颜色区分数据类型：绿=单帧RGB · 蓝=Action Chunk · 橙=单步控制/状态 · 紫=配置/RPC</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+          <svg id="dag-svg" viewBox="0 0 1120 820" class="w-full min-w-[900px] h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted-foreground)" />
+              </marker>
+              <marker id="arr-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)" />
+              </marker>
+              <marker id="arr-success" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--success)" />
+              </marker>
+              <marker id="arr-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--chart-1)" />
+              </marker>
+              <marker id="arr-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--chart-2)" />
+              </marker>
+              <marker id="arr-c3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--chart-3)" />
+              </marker>
+            </defs>
+
+            <!-- Outer boundary: deploy/ -->
+            <rect x="8" y="8" width="760" height="804" rx="14" fill="var(--content)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="24" y="30" font-size="13" font-weight="700" fill="var(--foreground)">deploy/ （本次重构范围 · 100% 内部收敛 · 零 torch 依赖）</text>
+
+            <!-- Outer boundary: FluxVLA untouched -->
+            <rect x="920" y="8" width="192" height="804" rx="14" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1.5" stroke-dasharray="6 5" />
+            <text x="934" y="30" font-size="13" font-weight="700" fill="var(--muted-foreground)">FluxVLA 主仓库</text>
+            <text x="934" y="48" font-size="12" fill="var(--muted-foreground)">（只读边界 · 零改动）</text>
+
+            <!-- ============ L4: Entrypoints ============ -->
+            <rect x="20" y="44" width="736" height="78" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1" />
+            <text x="32" y="62" font-size="12" font-weight="600" fill="var(--muted-foreground)">L4 · 入口与离线工具层</text>
+
+            <!-- Node: cli_facade -->
+            <g class="arch-node" data-node="cli_facade">
+              <rect class="node-bg" x="32" y="70" width="384" height="44" rx="8" fill="color-mix(in srgb, var(--primary) 10%, var(--card))" stroke="var(--primary)" stroke-width="1.3" />
+              <!-- Mini icon: terminal >_ -->
+              <rect x="44" y="80" width="28" height="24" rx="4" fill="var(--content)" stroke="var(--primary)" stroke-width="1.2" />
+              <polyline points="50,88 55,92 50,96" fill="none" stroke="var(--primary)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              <line x1="58" y1="96" x2="66" y2="96" stroke="var(--primary)" stroke-width="1.6" stroke-linecap="round" />
+              <text x="84" y="89" font-size="12" font-weight="700" fill="var(--foreground)">deploy/scripts/panthera.sh</text>
+              <text x="84" y="106" font-size="12" fill="var(--muted-foreground)">双环境分发 · 直调 core.serve / core.runner</text>
+            </g>
+
+            <!-- Node: tools -->
+            <g class="arch-node" data-node="tools">
+              <rect class="node-bg" x="430" y="70" width="314" height="44" rx="8" fill="color-mix(in srgb, var(--primary) 10%, var(--card))" stroke="var(--primary)" stroke-width="1.3" />
+              <!-- Mini icon: bar chart / wrench -->
+              <rect x="442" y="80" width="28" height="24" rx="4" fill="var(--content)" stroke="var(--primary)" stroke-width="1.2" />
+              <rect x="447" y="93" width="4" height="7" fill="var(--primary)" />
+              <rect x="454" y="88" width="4" height="12" fill="var(--primary)" />
+              <rect x="461" y="84" width="4" height="16" fill="var(--primary)" />
+              <text x="482" y="89" font-size="12" font-weight="700" fill="var(--foreground)">deploy/tools/</text>
+              <text x="482" y="106" font-size="12" fill="var(--muted-foreground)">replay · export · bench 离线工具</text>
+            </g>
+
+            <!-- Arrow L4 -> L3 -->
+            <line x1="224" y1="122" x2="224" y2="156" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arr-primary)" />
+            <line x1="586" y1="122" x2="586" y2="156" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arr-primary)" />
+            <rect x="242" y="128" width="186" height="22" rx="11" fill="var(--card)" stroke="var(--primary)" stroke-width="1" />
+            <text x="335" y="143" text-anchor="middle" font-size="12" font-weight="600" fill="var(--primary)">YAML 配置 / --set / 运行模式</text>
+
+            <!-- ============ L3: deploy/core/ ============ -->
+            <rect x="20" y="156" width="736" height="214" rx="10" fill="color-mix(in srgb, var(--chart-1) 6%, var(--card))" stroke="color-mix(in srgb, var(--chart-1) 40%, var(--border))" stroke-width="1.2" />
+            <text x="32" y="176" font-size="12" font-weight="700" fill="var(--chart-1)">L3 · deploy/core/ （通用会话编排与调度 · 与机型 / 模型 / 相机解耦）</text>
+
+            <!-- Row 1: config, runner, scheduler, policy_client (rightmost facing ZMQ!) -->
+            <!-- core_config -->
+            <g class="arch-node" data-node="core_config">
+              <rect class="node-bg" x="32" y="186" width="168" height="82" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: YAML doc + check badge -->
+              <rect x="86" y="194" width="30" height="26" rx="3" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.2" />
+              <line x1="91" y1="201" x2="108" y2="201" stroke="var(--muted-foreground)" stroke-width="1.4" />
+              <line x1="91" y1="207" x2="111" y2="207" stroke="var(--muted-foreground)" stroke-width="1.4" />
+              <line x1="91" y1="213" x2="104" y2="213" stroke="var(--muted-foreground)" stroke-width="1.4" />
+              <circle cx="118" cy="216" r="7" fill="var(--success)" />
+              <polyline points="114.5,216 117,218.5 121.5,213.5" fill="none" stroke="var(--background)" stroke-width="1.6" stroke-linecap="round" />
+              <text x="116" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">config.py</text>
+              <text x="116" y="258" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">base/model/local 展开</text>
+            </g>
+
+            <!-- core_runner -->
+            <g class="arch-node selected" data-node="core_runner">
+              <rect class="node-bg" x="212" y="186" width="168" height="82" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: multi-episode loop (Ep -> Home -> Ep) -->
+              <rect x="250" y="194" width="30" height="18" rx="3" fill="color-mix(in srgb, var(--chart-1) 18%, var(--content))" stroke="var(--chart-1)" stroke-width="1.1" />
+              <text x="265" y="207" text-anchor="middle" font-size="12" fill="var(--chart-1)">Ep</text>
+              <path d="M 282 203 L 304 203" stroke="var(--chart-1)" stroke-width="1.4" marker-end="url(#arr-c1)" />
+              <rect x="307" y="194" width="32" height="18" rx="3" fill="var(--content)" stroke="var(--chart-2)" stroke-width="1.1" />
+              <path d="M 323 213 C 323 224, 265 224, 265 213" fill="none" stroke="var(--muted-foreground)" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#arr-muted)" />
+              <text x="296" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">runner.py</text>
+              <text x="296" y="258" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">统一多回合 Session</text>
+            </g>
+
+            <!-- core_scheduler -->
+            <g class="arch-node" data-node="core_scheduler">
+              <rect class="node-bg" x="392" y="186" width="168" height="82" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: RTC overlapping action chunks -->
+              <rect x="416" y="195" width="72" height="10" rx="2" fill="color-mix(in srgb, var(--chart-2) 28%, var(--content))" stroke="var(--chart-2)" stroke-width="1" />
+              <rect x="454" y="208" width="84" height="10" rx="2" fill="color-mix(in srgb, var(--chart-1) 28%, var(--content))" stroke="var(--chart-1)" stroke-width="1" />
+              <line x1="454" y1="192" x2="454" y2="221" stroke="var(--error)" stroke-width="1.3" stroke-dasharray="2 2" />
+              <text x="476" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">scheduler.py</text>
+              <text x="476" y="258" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Async / RTC 块调度</text>
+            </g>
+
+            <!-- core_policy_client -->
+            <g class="arch-node" data-node="core_policy_client">
+              <rect class="node-bg" x="572" y="186" width="172" height="82" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: packet encode SHM/JPEG + socket -->
+              <rect x="606" y="195" width="38" height="22" rx="3" fill="color-mix(in srgb, var(--success) 16%, var(--content))" stroke="var(--success)" stroke-width="1.1" />
+              <circle cx="617" cy="204" r="3.5" fill="var(--success)" />
+              <polyline points="610,213 622,206 632,213 640,208" fill="none" stroke="var(--success)" stroke-width="1.2" />
+              <line x1="646" y1="206" x2="668" y2="206" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arr-c1)" />
+              <rect x="671" y="196" width="36" height="20" rx="3" fill="color-mix(in srgb, var(--chart-1) 18%, var(--content))" stroke="var(--chart-1)" stroke-width="1.1" />
+              <line x1="677" y1="203" x2="701" y2="203" stroke="var(--chart-1)" stroke-width="1.4" />
+              <line x1="677" y1="209" x2="696" y2="209" stroke="var(--chart-1)" stroke-width="1.4" />
+              <text x="658" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">policy_client.py</text>
+              <text x="658" y="258" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ZMQ · SHM / JPEG 打包</text>
+            </g>
+
+            <!-- Row 2: recorder, trigger, serve (rightmost facing serving/serve.py!) -->
+            <!-- core_recorder -->
+            <g class="arch-node" data-node="core_recorder">
+              <rect class="node-bg" x="32" y="280" width="232" height="78" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: filmstrip + jsonl cylinder -->
+              <rect x="48" y="294" width="38" height="26" rx="3" fill="var(--content)" stroke="var(--success)" stroke-width="1.2" />
+              <line x1="56" y1="294" x2="56" y2="320" stroke="var(--success)" stroke-width="1" />
+              <line x1="78" y1="294" x2="78" y2="320" stroke="var(--success)" stroke-width="1" />
+              <polygon points="64,301 73,307 64,313" fill="var(--success)" />
+              <rect x="48" y="326" width="38" height="18" rx="3" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="54" y1="333" x2="80" y2="333" stroke="var(--muted-foreground)" stroke-width="1.2" />
+              <line x1="54" y1="339" x2="72" y2="339" stroke="var(--muted-foreground)" stroke-width="1.2" />
+              <text x="100" y="314" font-size="12" font-weight="700" fill="var(--foreground)">recorder.py</text>
+              <text x="100" y="333" font-size="12" fill="var(--muted-foreground)">N路 H.264 视频 + JSONL</text>
+            </g>
+
+            <!-- core_trigger -->
+            <g class="arch-node" data-node="core_trigger">
+              <rect class="node-bg" x="278" y="280" width="224" height="78" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: [Space] keycap + pedal -->
+              <rect x="292" y="297" width="46" height="18" rx="4" fill="var(--content)" stroke="var(--warning)" stroke-width="1.2" />
+              <line x1="304" y1="309" x2="326" y2="309" stroke="var(--warning)" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M 296 338 L 310 324 L 336 334 L 336 340 L 296 340 Z" fill="color-mix(in srgb, var(--warning) 20%, var(--content))" stroke="var(--warning)" stroke-width="1.2" />
+              <text x="350" y="314" font-size="12" font-weight="700" fill="var(--foreground)">trigger.py</text>
+              <text x="350" y="333" font-size="12" fill="var(--muted-foreground)">键盘 / 脚踏接管事件</text>
+            </g>
+
+            <!-- core_serve -->
+            <g class="arch-node" data-node="core_serve">
+              <rect class="node-bg" x="516" y="280" width="228" height="78" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+              <!-- Mini sketch: rocket / execv launch -->
+              <circle cx="546" cy="319" r="18" fill="color-mix(in srgb, var(--primary) 14%, var(--content))" stroke="var(--primary)" stroke-width="1.2" />
+              <polygon points="541,311 555,319 541,327" fill="var(--primary)" />
+              <text x="576" y="314" font-size="12" font-weight="700" fill="var(--foreground)">serve.py</text>
+              <text x="576" y="333" font-size="12" fill="var(--muted-foreground)">拼装 CLI 参数并拉起服务</text>
+            </g>
+
+            <!-- Arrows L3 <-> L2 (with explicit data pills!) -->
+            <line x1="210" y1="370" x2="210" y2="416" stroke="var(--chart-1)" stroke-width="1.8" marker-end="url(#arr-c1)" />
+            <rect x="44" y="381" width="290" height="24" rx="12" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.1" />
+            <text x="189" y="397" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">↓ Action Chunk (H×D) / reserve / 模式切换</text>
+
+            <line x1="560" y1="416" x2="560" y2="370" stroke="var(--chart-2)" stroke-width="1.8" marker-end="url(#arr-c2)" />
+            <rect x="404" y="381" width="318" height="24" rx="12" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.1" />
+            <text x="563" y="397" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-2)">↑ 状态快照 qpos (SHM) + 逐拍遥测 (Queue)</text>
+
+            <!-- ============ L2: deploy/control/ ============ -->
+            <rect x="20" y="416" width="736" height="114" rx="10" fill="color-mix(in srgb, var(--chart-2) 7%, var(--card))" stroke="color-mix(in srgb, var(--chart-2) 45%, var(--border))" stroke-width="1.2" />
+            <text x="32" y="436" font-size="12" font-weight="700" fill="var(--chart-2)">L2 · deploy/control/ （独立实时控制进程框架 · 合并单双臂循环）</text>
+
+            <!-- ctrl_process -->
+            <g class="arch-node" data-node="ctrl_process">
+              <rect class="node-bg" x="32" y="446" width="186" height="74" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.3" />
+              <!-- Mini sketch: IPC pipes + SHM block -->
+              <rect x="52" y="454" width="42" height="12" rx="3" fill="color-mix(in srgb, var(--primary) 16%, var(--content))" stroke="var(--primary)" stroke-width="1" />
+              <line x1="94" y1="460" x2="148" y2="460" stroke="var(--primary)" stroke-width="1.5" marker-start="url(#arr-primary)" marker-end="url(#arr-primary)" />
+              <rect x="150" y="454" width="48" height="12" rx="3" fill="color-mix(in srgb, var(--chart-2) 18%, var(--content))" stroke="var(--chart-2)" stroke-width="1" />
+              <text x="125" y="490" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">process.py + ipc.py</text>
+              <text x="125" y="508" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">父进程代理 &amp; SHM/Pipe</text>
+            </g>
+
+            <!-- Arrow process -> loop -->
+            <line x1="218" y1="483" x2="246" y2="483" stroke="var(--primary)" stroke-width="1.5" marker-start="url(#arr-primary)" marker-end="url(#arr-primary)" />
+
+            <!-- ctrl_loop -->
+            <g class="arch-node" data-node="ctrl_loop">
+              <rect class="node-bg" x="246" y="446" width="214" height="74" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.3" />
+              <!-- Mini sketch: 30/180 Hz clock pulse wave -->
+              <polyline points="274,468 286,468 286,455 300,455 300,468 314,468 314,455 328,455 328,468 342,468 342,455 356,455 356,468 370,468"
+                        fill="none" stroke="var(--chart-2)" stroke-width="1.6" stroke-linejoin="round" />
+              <text x="382" y="466" font-size="12" font-weight="600" fill="var(--chart-2)">180Hz</text>
+              <text x="353" y="490" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">loop.py (唯一实时循环)</text>
+              <text x="353" y="508" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">时钟节拍 · Stale 保位 · 停机</text>
+            </g>
+
+            <!-- Arrow loop -> arms -->
+            <line x1="460" y1="483" x2="486" y2="483" stroke="var(--chart-2)" stroke-width="1.5" marker-end="url(#arr-c2)" />
+
+            <!-- ctrl_arms -->
+            <g class="arch-node" data-node="ctrl_arms">
+              <rect class="node-bg" x="486" y="446" width="258" height="74" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.3" />
+              <!-- Mini sketch: 4-state FSM (POLICY -> ALIGN -> HUMAN -> HOLD) -->
+              <circle cx="526" cy="462" r="7" fill="color-mix(in srgb, var(--chart-1) 25%, var(--content))" stroke="var(--chart-1)" stroke-width="1.2" />
+              <line x1="533" y1="462" x2="572" y2="462" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr-muted)" />
+              <circle cx="582" cy="462" r="7" fill="color-mix(in srgb, var(--warning) 25%, var(--content))" stroke="var(--warning)" stroke-width="1.2" />
+              <line x1="589" y1="462" x2="628" y2="462" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr-muted)" />
+              <circle cx="638" cy="462" r="7" fill="color-mix(in srgb, var(--success) 25%, var(--content))" stroke="var(--success)" stroke-width="1.2" />
+              <line x1="645" y1="462" x2="684" y2="462" stroke="var(--muted-foreground)" stroke-width="1.2" marker-end="url(#arr-muted)" />
+              <circle cx="694" cy="462" r="7" fill="color-mix(in srgb, var(--error) 25%, var(--content))" stroke="var(--error)" stroke-width="1.2" />
+              <text x="615" y="490" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">single_arm.py | dual_arm.py</text>
+              <text x="615" y="508" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">纯状态机（POLICY ⇄ HUMAN ⇄ HOLD）</text>
+            </g>
+
+            <!-- Arrow L2 -> L1 -->
+            <line x1="388" y1="530" x2="388" y2="564" stroke="var(--chart-2)" stroke-width="1.6" marker-end="url(#arr-c2)" />
+            <rect x="210" y="535" width="356" height="22" rx="11" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1" />
+            <text x="388" y="550" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-2)">Action Chunk (H×D) → 离散制动安全单步 (q_cmd, v_cmd)</text>
+
+            <!-- ============ L1: Base Kernel ============ -->
+            <rect x="20" y="564" width="736" height="86" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.2" />
+            <text x="32" y="584" font-size="12" font-weight="700" fill="var(--foreground)">L1 · 无依赖数学与契约基座（消除循环依赖的底层锚点）</text>
+
+            <!-- core_types -->
+            <g class="arch-node" data-node="core_types">
+              <rect class="node-bg" x="32" y="594" width="348" height="46" rx="8" fill="var(--content)" stroke="var(--border)" stroke-width="1.3" />
+              <!-- Mini sketch: struct blocks -->
+              <rect x="44" y="603" width="32" height="28" rx="4" fill="var(--card)" stroke="var(--muted-foreground)" stroke-width="1.2" />
+              <rect x="49" y="608" width="22" height="5" rx="1" fill="var(--primary)" />
+              <rect x="49" y="616" width="16" height="4" rx="1" fill="var(--muted-foreground)" />
+              <rect x="49" y="623" width="20" height="4" rx="1" fill="var(--muted-foreground)" />
+              <text x="88" y="613" font-size="12" font-weight="700" fill="var(--foreground)">core/types.py</text>
+              <text x="88" y="631" font-size="12" fill="var(--muted-foreground)">RobotSpec · JointLimits · MITParams</text>
+            </g>
+
+            <!-- core_trajectory -->
+            <g class="arch-node" data-node="core_trajectory">
+              <rect class="node-bg" x="394" y="594" width="350" height="46" rx="8" fill="var(--content)" stroke="var(--border)" stroke-width="1.3" />
+              <!-- Mini sketch: smooth S-curve bounded by dashed rails -->
+              <rect x="406" y="603" width="46" height="28" rx="4" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.2" />
+              <line x1="410" y1="608" x2="448" y2="608" stroke="var(--error)" stroke-width="1" stroke-dasharray="2 2" />
+              <line x1="410" y1="626" x2="448" y2="626" stroke="var(--error)" stroke-width="1" stroke-dasharray="2 2" />
+              <path d="M 411 623 C 422 623, 428 611, 447 611" fill="none" stroke="var(--chart-2)" stroke-width="1.8" />
+              <text x="464" y="613" font-size="12" font-weight="700" fill="var(--foreground)">core/trajectory.py</text>
+              <text x="464" y="631" font-size="12" fill="var(--muted-foreground)">N-DOF 安全投影 · TrajectoryBuffer</text>
+            </g>
+
+            <!-- Arrows Slots -> Core/Control with explicit payload pills -->
+            <line x1="148" y1="686" x2="148" y2="650" stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-primary)" />
+            <rect x="64" y="657" width="168" height="22" rx="11" fill="var(--card)" stroke="var(--primary)" stroke-width="1" />
+            <text x="148" y="672" text-anchor="middle" font-size="12" font-weight="600" fill="var(--primary)">校验规则 &amp; CLI 参数</text>
+
+            <line x1="388" y1="686" x2="388" y2="650" stroke="var(--success)" stroke-width="1.6" marker-end="url(#arr-success)" />
+            <rect x="296" y="657" width="184" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1" />
+            <text x="388" y="672" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">↑ N 路单帧 RGB (H×W×3)</text>
+
+            <line x1="628" y1="686" x2="628" y2="650" stroke="var(--chart-2)" stroke-width="1.6" marker-start="url(#arr-c2)" marker-end="url(#arr-c2)" />
+            <rect x="528" y="657" width="200" height="22" rx="11" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1" />
+            <text x="628" y="672" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-2)">↓ 单步目标 ⇄ ↑ 电机反馈</text>
+
+            <!-- ============ L0: Three Extension Slots ============ -->
+            <rect x="20" y="686" width="736" height="114" rx="10" fill="color-mix(in srgb, var(--chart-3) 8%, var(--card))" stroke="color-mix(in srgb, var(--chart-3) 48%, var(--border))" stroke-width="1.4" />
+            <text x="32" y="706" font-size="12" font-weight="700" fill="var(--chart-3)">三大横向扩展插槽（Registry 注册注入 · 新增模型 / 相机 / 机型零内核改动）</text>
+
+            <!-- slot_policies -->
+            <g class="arch-node" data-node="slot_policies">
+              <rect class="node-bg" x="32" y="716" width="232" height="74" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.4" />
+              <!-- Mini sketch: plug-in stacked cards -->
+              <rect x="44" y="730" width="38" height="32" rx="4" fill="var(--content)" stroke="var(--chart-3)" stroke-width="1.2" />
+              <rect x="50" y="736" width="26" height="6" rx="1.5" fill="var(--chart-3)" />
+              <rect x="50" y="745" width="26" height="6" rx="1.5" fill="color-mix(in srgb, var(--chart-3) 55%, var(--content))" />
+              <rect x="50" y="754" width="26" height="5" rx="1.5" fill="none" stroke="var(--chart-3)" stroke-dasharray="2 2" />
+              <text x="94" y="737" font-size="12" font-weight="700" fill="var(--foreground)">deploy/policies/</text>
+              <text x="94" y="755" font-size="12" fill="var(--muted-foreground)">pi05 · lingbot · openwam</text>
+              <text x="94" y="775" font-size="12" font-weight="600" fill="var(--chart-3)">+ 新模型配置插槽</text>
+            </g>
+
+            <!-- slot_cameras -->
+            <g class="arch-node" data-node="slot_cameras">
+              <rect class="node-bg" x="278" y="716" width="224" height="74" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.4" />
+              <!-- Mini sketch: camera lens + RGB tiles -->
+              <rect x="290" y="732" width="34" height="24" rx="5" fill="var(--content)" stroke="var(--success)" stroke-width="1.3" />
+              <circle cx="307" cy="744" r="7" fill="color-mix(in srgb, var(--success) 20%, var(--content))" stroke="var(--success)" stroke-width="1.3" />
+              <circle cx="307" cy="744" r="2.5" fill="var(--success)" />
+              <rect x="296" y="727" width="12" height="5" rx="1.5" fill="var(--success)" />
+              <text x="336" y="737" font-size="12" font-weight="700" fill="var(--foreground)">deploy/cameras/</text>
+              <text x="336" y="755" font-size="12" fill="var(--muted-foreground)">manager · realsense · sim</text>
+              <text x="336" y="775" font-size="12" font-weight="600" fill="var(--chart-3)">+ 任意 N 路 / 新后端</text>
+            </g>
+
+            <!-- slot_robots -->
+            <g class="arch-node" data-node="slot_robots">
+              <rect class="node-bg" x="516" y="716" width="228" height="74" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.4" />
+              <!-- Mini sketch: 6-DOF articulated robot arm -->
+              <line x1="528" y1="770" x2="554" y2="770" stroke="var(--chart-2)" stroke-width="2.5" stroke-linecap="round" />
+              <line x1="541" y1="770" x2="536" y2="748" stroke="var(--chart-2)" stroke-width="2.4" stroke-linecap="round" />
+              <line x1="536" y1="748" x2="555" y2="736" stroke="var(--chart-2)" stroke-width="2.2" stroke-linecap="round" />
+              <circle cx="541" cy="768" r="3" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+              <circle cx="536" cy="748" r="3" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+              <polyline points="555,736 562,732 560,740" fill="none" stroke="var(--chart-2)" stroke-width="1.6" stroke-linecap="round" />
+              <text x="572" y="737" font-size="12" font-weight="700" fill="var(--foreground)">deploy/robots/</text>
+              <text x="572" y="755" font-size="12" fill="var(--muted-foreground)">panthera/ (SDK·预检·双臂)</text>
+              <text x="572" y="775" font-size="12" font-weight="600" fill="var(--chart-3)">+ 新机型 (Franka/SO101)</text>
+            </g>
+
+            <!-- ============ FluxVLA Right Column Blocks ============ -->
+            <!-- FluxVLA serving/zmq_server -->
+            <g class="arch-node" data-node="fluxvla_serve">
+              <rect class="node-bg" x="932" y="182" width="168" height="178" rx="10" fill="var(--card)" stroke="var(--muted-foreground)" stroke-dasharray="4 3" stroke-width="1.3" />
+              <!-- Mini sketch: GPU server rack -->
+              <rect x="984" y="196" width="64" height="36" rx="4" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1.2" />
+              <line x1="992" y1="208" x2="1040" y2="208" stroke="var(--muted-foreground)" stroke-width="1.2" />
+              <line x1="992" y1="220" x2="1040" y2="220" stroke="var(--muted-foreground)" stroke-width="1.2" />
+              <circle cx="996" cy="202" r="2" fill="var(--success)" />
+              <circle cx="996" cy="214" r="2" fill="var(--chart-1)" />
+              <circle cx="996" cy="226" r="2" fill="var(--chart-2)" />
+              <text x="1016" y="256" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">serving/serve.py</text>
+              <text x="1016" y="276" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">zmq_server.py</text>
+              <text x="1016" y="296" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">InferencePolicy</text>
+              <text x="1016" y="324" text-anchor="middle" font-size="12" font-weight="600" fill="var(--muted-foreground)">进程隔离 · 只通信</text>
+            </g>
+
+            <!-- FluxVLA models -->
+            <g class="arch-node" data-node="fluxvla_models">
+              <rect class="node-bg" x="932" y="388" width="168" height="126" rx="10" fill="var(--card)" stroke="var(--muted-foreground)" stroke-dasharray="4 3" stroke-width="1.3" />
+              <!-- Mini sketch: neural net nodes -->
+              <circle cx="984" cy="410" r="4" fill="var(--muted-foreground)" />
+              <circle cx="984" cy="426" r="4" fill="var(--muted-foreground)" />
+              <circle cx="1016" cy="404" r="4" fill="var(--muted-foreground)" />
+              <circle cx="1016" cy="418" r="4" fill="var(--muted-foreground)" />
+              <circle cx="1016" cy="432" r="4" fill="var(--muted-foreground)" />
+              <circle cx="1048" cy="418" r="4.5" fill="var(--chart-1)" />
+              <line x1="988" y1="410" x2="1012" y2="404" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="988" y1="410" x2="1012" y2="418" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="988" y1="426" x2="1012" y2="418" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="988" y1="426" x2="1012" y2="432" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="1020" y1="404" x2="1044" y2="418" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="1020" y1="418" x2="1044" y2="418" stroke="var(--muted-foreground)" stroke-width="1" />
+              <line x1="1020" y1="432" x2="1044" y2="418" stroke="var(--muted-foreground)" stroke-width="1" />
+              <text x="1016" y="460" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">fluxvla/models/</text>
+              <text x="1016" y="480" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">PI0.5 / LingBot / ...</text>
+              <text x="1016" y="500" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">保持原样不动</text>
+            </g>
+
+            <!-- FluxVLA scripts/test -->
+            <g class="arch-node" data-node="fluxvla_ext">
+              <rect class="node-bg" x="932" y="544" width="168" height="104" rx="10" fill="var(--card)" stroke="var(--muted-foreground)" stroke-dasharray="4 3" stroke-width="1.3" />
+              <text x="1016" y="582" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">scripts/ &amp; test/</text>
+              <text x="1016" y="604" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">benchmark / serving</text>
+              <text x="1016" y="626" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">直接导入 deploy.core.*</text>
+            </g>
+
+            <!-- Clean Non-Crossing Boundary Arrows: deploy/ <-> FluxVLA (x=744..932) -->
+            <!-- 1. Obs Request (ZMQ) -->
+            <line x1="744" y1="206" x2="932" y2="206" stroke="var(--success)" stroke-width="2" marker-end="url(#arr-success)" />
+            <rect x="774" y="182" width="140" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1.1" />
+            <text x="844" y="197" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">ZMQ: 单帧+qpos →</text>
+
+            <!-- 2. Action Chunk Reply (ZMQ) -->
+            <line x1="932" y1="252" x2="744" y2="252" stroke="var(--chart-1)" stroke-width="2" marker-end="url(#arr-c1)" />
+            <rect x="774" y="258" width="140" height="22" rx="11" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.1" />
+            <text x="844" y="273" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">← Action Chunk</text>
+
+            <!-- 3. execv launch -->
+            <line x1="744" y1="322" x2="932" y2="322" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-primary)" />
+            <rect x="780" y="328" width="128" height="22" rx="11" fill="var(--card)" stroke="var(--primary)" stroke-width="1.1" />
+            <text x="844" y="343" text-anchor="middle" font-size="12" font-weight="600" fill="var(--primary)">execv 启动命令 →</text>
+
+            <!-- Internal FluxVLA call -->
+            <line x1="1016" y1="360" x2="1016" y2="388" stroke="var(--muted-foreground)" stroke-width="1.4" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+          </svg>
+        </div>
+      </div>
+
+      <!-- Detail Inspector -->
+      <aside id="node-inspector" class="xl:col-span-3 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0">
+        <!-- Populated by JS -->
+      </aside>
+    </section>
+
+    <!-- ================= TAB 2: 3-PROCESS RUNTIME DATAFLOW ================= -->
+    <section id="panel-runtime" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold m-0">三进程运行时数据流（清晰标出单帧 RGB / Action Chunk / 单步伺服指令传递）</h2>
+          <span class="text-xs text-[var(--muted-foreground)]">进程 1 保持 FluxVLA 原生代码不改动；进程 2 与进程 3 内部解耦且保持硬实时隔离</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+          <svg viewBox="0 0 1120 610" class="w-full min-w-[900px] h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="rt-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted-foreground)" />
+              </marker>
+              <marker id="rt-success" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--success)" />
+              </marker>
+              <marker id="rt-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--chart-1)" />
+              </marker>
+              <marker id="rt-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--chart-2)" />
+              </marker>
+              <marker id="rt-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)" />
+              </marker>
+              <marker id="rt-error" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--error)" />
+              </marker>
+            </defs>
+
+            <!-- ============ Process 1: Policy Server ============ -->
+            <rect x="10" y="14" width="248" height="582" rx="14" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1.5" stroke-dasharray="6 4" />
+            <text x="24" y="38" font-size="13" font-weight="700" fill="var(--muted-foreground)">进程 1 · Policy Server</text>
+            <text x="24" y="56" font-size="12" fill="var(--muted-foreground)">fluxvla 环境 (本机/远程 GPU)</text>
+            <text x="24" y="74" font-size="12" font-weight="600" fill="var(--muted-foreground)">FluxVLA 原生代码 · 不改动</text>
+
+            <!-- P1 Card 1: zmq_server -->
+            <rect x="24" y="92" width="220" height="102" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.3" />
+            <!-- Icon: ZMQ socket router -->
+            <rect x="100" y="102" width="68" height="24" rx="5" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1.1" />
+            <circle cx="114" cy="114" r="4" fill="var(--success)" />
+            <line x1="120" y1="114" x2="148" y2="114" stroke="var(--muted-foreground)" stroke-width="1.4" />
+            <circle cx="154" cy="114" r="4" fill="var(--chart-1)" />
+            <text x="134" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">serving/zmq_server.py</text>
+            <text x="134" y="164" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">get_status / predict_action</text>
+            <text x="134" y="182" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">透传 rtc / seed / prefill</text>
+
+            <!-- P1 Internal arrows: zmq_server <-> InferencePolicy -->
+            <line x1="88" y1="194" x2="88" y2="254" stroke="var(--success)" stroke-width="1.7" marker-end="url(#rt-success)" />
+            <line x1="180" y1="254" x2="180" y2="194" stroke="var(--chart-1)" stroke-width="1.7" marker-end="url(#rt-c1)" />
+            <rect x="26" y="213" width="112" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1" />
+            <text x="82" y="228" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">↓ 单帧 + qpos</text>
+            <rect x="142" y="213" width="102" height="22" rx="11" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1" />
+            <text x="193" y="228" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">↑ 动作块 H×D</text>
+
+            <!-- P1 Card 2: InferencePolicy -->
+            <rect x="24" y="254" width="220" height="142" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.3" />
+            <!-- Mini sketch: [RGB+qpos] -> Neural Chip -> [H x D chunk] -->
+            <rect x="42" y="272" width="32" height="28" rx="4" fill="color-mix(in srgb, var(--success) 16%, var(--content))" stroke="var(--success)" stroke-width="1.1" />
+            <circle cx="52" cy="282" r="3" fill="var(--success)" />
+            <polyline points="46,294 56,286 68,295" fill="none" stroke="var(--success)" stroke-width="1.2" />
+            <line x1="76" y1="286" x2="96" y2="286" stroke="var(--muted-foreground)" stroke-width="1.3" marker-end="url(#rt-muted)" />
+            <rect x="98" y="268" width="54" height="36" rx="6" fill="var(--content)" stroke="var(--primary)" stroke-width="1.3" />
+            <text x="125" y="290" text-anchor="middle" font-size="12" font-weight="700" fill="var(--primary)">VLA</text>
+            <line x1="154" y1="286" x2="174" y2="286" stroke="var(--chart-1)" stroke-width="1.3" marker-end="url(#rt-c1)" />
+            <!-- Action chunk grid -->
+            <rect x="176" y="270" width="48" height="32" rx="4" fill="color-mix(in srgb, var(--chart-1) 16%, var(--content))" stroke="var(--chart-1)" stroke-width="1.1" />
+            <line x1="184" y1="278" x2="216" y2="278" stroke="var(--chart-1)" stroke-width="1.5" />
+            <line x1="184" y1="286" x2="216" y2="286" stroke="var(--chart-1)" stroke-width="1.5" />
+            <line x1="184" y1="294" x2="216" y2="294" stroke="var(--chart-1)" stroke-width="1.5" />
+
+            <text x="134" y="330" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">InferencePolicy (GPU)</text>
+            <text x="134" y="350" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">PI0.5 / LingBot V2 / OpenWAM</text>
+            <text x="134" y="370" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">单帧 + 状态 → Action Chunk</text>
+
+            <!-- P1 Card 3: launcher note -->
+            <rect x="24" y="486" width="220" height="90" rx="10" fill="color-mix(in srgb, var(--chart-3) 10%, var(--card))" stroke="var(--chart-3)" stroke-width="1.2" />
+            <!-- Icon: play/rocket -->
+            <circle cx="52" cy="531" r="14" fill="var(--content)" stroke="var(--chart-3)" stroke-width="1.2" />
+            <polygon points="48,524 60,531 48,538" fill="var(--chart-3)" />
+            <text x="78" y="520" font-size="12" font-weight="700" fill="var(--foreground)">deploy/core/serve.py</text>
+            <text x="78" y="538" font-size="12" fill="var(--muted-foreground)">+ policies/*.py 拼装参数</text>
+            <text x="78" y="556" font-size="12" fill="var(--chart-3)">经 execv 拉起本进程</text>
+
+            <!-- ============ Process 2: Runner Process ============ -->
+            <rect x="410" y="14" width="290" height="582" rx="14" fill="color-mix(in srgb, var(--chart-1) 6%, var(--content))" stroke="var(--chart-1)" stroke-width="1.5" />
+            <text x="424" y="38" font-size="13" font-weight="700" fill="var(--chart-1)">进程 2 · Runner 主进程</text>
+            <text x="424" y="56" font-size="12" fill="var(--muted-foreground)">panthera 环境 · 编排 / 采图 / 录像</text>
+
+            <!-- P2 Card 1: policy_client -->
+            <rect x="424" y="88" width="262" height="86" rx="10" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+            <!-- Icon: SHM/JPEG packet -->
+            <rect x="438" y="106" width="38" height="28" rx="4" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.2" />
+            <rect x="444" y="112" width="12" height="16" rx="2" fill="color-mix(in srgb, var(--success) 35%, var(--content))" stroke="var(--success)" stroke-width="1" />
+            <rect x="460" y="112" width="10" height="16" rx="2" fill="color-mix(in srgb, var(--chart-1) 35%, var(--content))" stroke="var(--chart-1)" stroke-width="1" />
+            <text x="488" y="116" font-size="12" font-weight="700" fill="var(--foreground)">core/policy_client.py</text>
+            <text x="488" y="135" font-size="12" fill="var(--muted-foreground)">动态 image_keys 压缩</text>
+            <text x="488" y="154" font-size="12" fill="var(--muted-foreground)">本机 SHM 零拷贝 / 远程 JPEG</text>
+
+            <!-- P2 Internal arrows: runner <-> policy_client -->
+            <line x1="498" y1="226" x2="498" y2="174" stroke="var(--success)" stroke-width="1.6" marker-end="url(#rt-success)" />
+            <line x1="612" y1="174" x2="612" y2="226" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#rt-c1)" />
+            <rect x="426" y="189" width="134" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1" />
+            <text x="493" y="204" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">↑ 单帧+qpos+RTC</text>
+            <rect x="566" y="189" width="118" height="22" rx="11" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1" />
+            <text x="625" y="204" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">↓ Action Chunk</text>
+
+            <!-- P2 Card 2: runner + scheduler -->
+            <rect x="424" y="226" width="262" height="114" rx="10" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+            <!-- Icon: RTC sliding window + trigger -->
+            <rect x="444" y="240" width="84" height="12" rx="3" fill="color-mix(in srgb, var(--chart-2) 25%, var(--content))" stroke="var(--chart-2)" stroke-width="1" />
+            <rect x="492" y="255" width="96" height="12" rx="3" fill="color-mix(in srgb, var(--chart-1) 25%, var(--content))" stroke="var(--chart-1)" stroke-width="1" />
+            <line x1="492" y1="237" x2="492" y2="270" stroke="var(--error)" stroke-width="1.4" stroke-dasharray="2 2" />
+            <rect x="614" y="242" width="54" height="22" rx="4" fill="var(--content)" stroke="var(--warning)" stroke-width="1.1" />
+            <text x="641" y="257" text-anchor="middle" font-size="12" font-weight="600" fill="var(--warning)">Space</text>
+            <text x="555" y="294" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">core/runner.py + scheduler.py</text>
+            <text x="555" y="313" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">SessionRunner + Hook + Trigger</text>
+            <text x="555" y="330" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">组装观测 · DelayBudget · RTC 调度</text>
+
+            <!-- P2 Internal arrow: cameras -> runner -->
+            <line x1="555" y1="382" x2="555" y2="340" stroke="var(--success)" stroke-width="1.8" marker-end="url(#rt-success)" />
+            <rect x="444" y="350" width="222" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1" />
+            <text x="555" y="365" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">↑ 最新同步单帧 RGB (read_latest)</text>
+
+            <!-- P2 Card 3: cameras/manager.py -->
+            <rect x="424" y="382" width="262" height="86" rx="10" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.4" />
+            <!-- Icon: multi-camera lenses -->
+            <rect x="438" y="400" width="32" height="24" rx="4" fill="var(--content)" stroke="var(--success)" stroke-width="1.2" />
+            <circle cx="454" cy="412" r="6" fill="color-mix(in srgb, var(--success) 20%, var(--content))" stroke="var(--success)" stroke-width="1.2" />
+            <rect x="446" y="428" width="28" height="20" rx="4" fill="var(--content)" stroke="var(--success)" stroke-width="1.1" />
+            <circle cx="460" cy="438" r="4.5" fill="var(--success)" />
+            <text x="486" y="410" font-size="12" font-weight="700" fill="var(--foreground)">cameras/manager.py (N 路)</text>
+            <text x="486" y="429" font-size="12" fill="var(--muted-foreground)">N 采集线程 + 1 回调分发线程</text>
+            <text x="486" y="448" font-size="12" fill="var(--muted-foreground)">新鲜度 &amp; 跨镜头偏斜校验</text>
+
+            <!-- P2 Internal arrow: cameras -> recorder -->
+            <line x1="555" y1="468" x2="555" y2="506" stroke="var(--success)" stroke-width="1.6" marker-end="url(#rt-success)" />
+            <rect x="444" y="476" width="222" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1" />
+            <text x="555" y="491" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">↓ 30fps 逐帧回调 (RGB + ts)</text>
+
+            <!-- P2 Card 4: recorder.py -->
+            <rect x="424" y="506" width="262" height="76" rx="10" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.3" />
+            <!-- Icon: filmstrip + mp4/jsonl -->
+            <rect x="438" y="524" width="36" height="28" rx="4" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.2" />
+            <polygon points="452,531 463,538 452,545" fill="var(--chart-1)" />
+            <text x="486" y="534" font-size="12" font-weight="700" fill="var(--foreground)">core/recorder.py</text>
+            <text x="486" y="553" font-size="12" fill="var(--muted-foreground)">N 路 FFmpeg H.264 + JSONL</text>
+            <text x="486" y="570" font-size="12" fill="var(--muted-foreground)">显式 sync_events / strict_init</text>
+
+            <!-- ============ Process 3: Realtime Control Process ============ -->
+            <rect x="854" y="14" width="256" height="582" rx="14" fill="color-mix(in srgb, var(--chart-2) 7%, var(--content))" stroke="var(--chart-2)" stroke-width="1.5" />
+            <text x="868" y="38" font-size="13" font-weight="700" fill="var(--chart-2)">进程 3 · 独立实时控制进程</text>
+            <text x="868" y="56" font-size="12" fill="var(--muted-foreground)">spawn 独占 GIL · 零图像/磁盘 I/O</text>
+
+            <!-- P3 Card 1: control/loop.py -->
+            <rect x="868" y="88" width="228" height="102" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.3" />
+            <!-- Icon: clock pulse -->
+            <polyline points="908,116 922,116 922,102 938,102 938,116 954,116 954,102 970,102 970,116 986,116 986,102 1002,102 1002,116 1018,116"
+                      fill="none" stroke="var(--chart-2)" stroke-width="1.7" />
+            <text x="1032" y="114" font-size="12" font-weight="600" fill="var(--chart-2)">180Hz</text>
+            <text x="982" y="142" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">control/loop.py</text>
+            <text x="982" y="160" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">30/180 Hz 单调时钟 + Pipe RPC</text>
+            <text x="982" y="178" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">统一 error_pipe + 兜底急停</text>
+
+            <!-- P3 Internal arrows: loop <-> single/dual arm -->
+            <line x1="934" y1="190" x2="934" y2="246" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#rt-c1)" />
+            <line x1="1032" y1="246" x2="1032" y2="190" stroke="var(--chart-2)" stroke-width="1.6" marker-end="url(#rt-c2)" />
+            <rect x="870" y="207" width="112" height="22" rx="11" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1" />
+            <text x="926" y="222" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">↓ 动作块 H×D</text>
+            <rect x="988" y="207" width="106" height="22" rx="11" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1" />
+            <text x="1041" y="222" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-2)">↑ 状态/事件</text>
+
+            <!-- P3 Card 2: single_arm / dual_arm + trajectory -->
+            <rect x="868" y="246" width="228" height="122" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.3" />
+            <!-- Icon: S-curve + limit rails + FSM -->
+            <rect x="884" y="258" width="90" height="32" rx="4" fill="var(--content)" stroke="var(--chart-2)" stroke-width="1.1" />
+            <line x1="890" y1="264" x2="968" y2="264" stroke="var(--error)" stroke-width="1" stroke-dasharray="3 2" />
+            <line x1="890" y1="284" x2="968" y2="284" stroke="var(--error)" stroke-width="1" stroke-dasharray="3 2" />
+            <path d="M 892 280 C 915 280, 932 268, 966 268" fill="none" stroke="var(--chart-2)" stroke-width="1.8" />
+            <!-- FSM mini nodes -->
+            <circle cx="998" cy="274" r="6" fill="color-mix(in srgb, var(--chart-1) 25%, var(--content))" stroke="var(--chart-1)" stroke-width="1.1" />
+            <line x1="1004" y1="274" x2="1028" y2="274" stroke="var(--muted-foreground)" stroke-width="1.1" marker-end="url(#rt-muted)" />
+            <circle cx="1036" cy="274" r="6" fill="color-mix(in srgb, var(--success) 25%, var(--content))" stroke="var(--success)" stroke-width="1.1" />
+            <line x1="1042" y1="274" x2="1066" y2="274" stroke="var(--muted-foreground)" stroke-width="1.1" marker-end="url(#rt-muted)" />
+            <circle cx="1074" cy="274" r="6" fill="color-mix(in srgb, var(--error) 25%, var(--content))" stroke="var(--error)" stroke-width="1.1" />
+
+            <text x="982" y="314" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">single_arm / dual_arm</text>
+            <text x="982" y="334" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">+ core/trajectory.py (N-DOF)</text>
+            <text x="982" y="354" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">动作块切片 → 离散制动安全投影</text>
+
+            <!-- P3 Internal arrows: controller <-> robots/<type> -->
+            <line x1="932" y1="368" x2="932" y2="426" stroke="var(--chart-2)" stroke-width="1.8" marker-end="url(#rt-c2)" />
+            <line x1="1034" y1="426" x2="1034" y2="368" stroke="var(--chart-3)" stroke-width="1.8" marker-end="url(#rt-c2)" />
+            <rect x="864" y="386" width="118" height="22" rx="11" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1" />
+            <text x="923" y="401" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-2)">↓ 单步 q, v, τ</text>
+            <rect x="986" y="386" width="116" height="22" rx="11" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1" />
+            <text x="1044" y="401" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-3)">↑ 反馈 q, v, τ</text>
+
+            <!-- P3 Card 3: robots/<type>/ -->
+            <rect x="868" y="426" width="228" height="156" rx="10" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.4" />
+            <!-- Icon: robot arm silhouette + CAN bus pulse -->
+            <line x1="910" y1="468" x2="942" y2="468" stroke="var(--chart-2)" stroke-width="2.6" stroke-linecap="round" />
+            <line x1="926" y1="468" x2="920" y2="448" stroke="var(--chart-2)" stroke-width="2.4" stroke-linecap="round" />
+            <line x1="920" y1="448" x2="944" y2="438" stroke="var(--chart-2)" stroke-width="2.2" stroke-linecap="round" />
+            <circle cx="926" cy="466" r="3" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+            <circle cx="920" cy="448" r="3" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+            <polyline points="944,438 952,434 950,443" fill="none" stroke="var(--chart-2)" stroke-width="1.6" />
+            <!-- CAN badge -->
+            <rect x="974" y="440" width="84" height="24" rx="5" fill="var(--content)" stroke="var(--chart-3)" stroke-width="1.1" />
+            <text x="1016" y="456" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-3)">CAN 1 / 2</text>
+
+            <text x="982" y="492" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">robots/&lt;type&gt;/ 硬件适配</text>
+            <text x="982" y="512" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">默认: robots/panthera/</text>
+            <text x="982" y="532" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">FollowerBackend + LeaderBackend</text>
+            <text x="982" y="552" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-3)">preflight + MotorFeedback</text>
+
+            <!-- ============ Cross-Process Arrows: P1 <-> P2 (x=258..410) ============ -->
+            <!-- Obs Request: P2 -> P1 -->
+            <line x1="410" y1="112" x2="258" y2="112" stroke="var(--success)" stroke-width="2" marker-end="url(#rt-success)" />
+            <rect x="264" y="84" width="140" height="22" rx="11" fill="var(--card)" stroke="var(--success)" stroke-width="1.1" />
+            <text x="334" y="99" text-anchor="middle" font-size="12" font-weight="600" fill="var(--success)">← 单帧+qpos+RTC</text>
+
+            <!-- Action Chunk Reply: P1 -> P2 -->
+            <line x1="258" y1="158" x2="410" y2="158" stroke="var(--chart-1)" stroke-width="2" marker-end="url(#rt-c1)" />
+            <rect x="264" y="164" width="140" height="22" rx="11" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.1" />
+            <text x="334" y="179" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">Action Chunk →</text>
+            <text x="334" y="140" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ZMQ (ipc SHM / tcp)</text>
+
+            <!-- ============ Cross-Process Arrows: P2 <-> P3 (x=700..854) ============ -->
+            <!-- 1. Pipe RPC: Action Chunk & Commands (P2 -> P3) -->
+            <line x1="700" y1="130" x2="854" y2="130" stroke="var(--chart-1)" stroke-width="2" marker-start="url(#rt-primary)" marker-end="url(#rt-c1)" />
+            <rect x="708" y="102" width="138" height="22" rx="11" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.1" />
+            <text x="777" y="117" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-1)">Pipe: 动作块 / RPC</text>
+
+            <!-- 2. SHM: State Snapshot (P3 -> P2) -->
+            <line x1="854" y1="254" x2="700" y2="254" stroke="var(--chart-2)" stroke-width="2" marker-end="url(#rt-c2)" />
+            <rect x="708" y="226" width="138" height="22" rx="11" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.1" />
+            <text x="777" y="241" text-anchor="middle" font-size="12" font-weight="600" fill="var(--chart-2)">SHM: qpos/mode</text>
+
+            <!-- 3. Queue: Per-tick telemetry (P3 -> P2 -> recorder) -->
+            <line x1="854" y1="330" x2="700" y2="330" stroke="var(--muted-foreground)" stroke-width="1.8" marker-end="url(#rt-muted)" />
+            <rect x="708" y="302" width="138" height="22" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.1" />
+            <text x="777" y="317" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">Queue: 30Hz 遥测</text>
+
+            <!-- 4. ErrPipe: Exception propagation (P3 -> P2) -->
+            <line x1="854" y1="406" x2="700" y2="406" stroke="var(--error)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#rt-error)" />
+            <rect x="708" y="378" width="138" height="22" rx="11" fill="var(--card)" stroke="var(--error)" stroke-width="1.1" />
+            <text x="777" y="393" text-anchor="middle" font-size="12" font-weight="600" fill="var(--error)">ErrPipe: 故障异常</text>
+          </svg>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+            <div class="font-semibold text-[var(--success)] mb-1">1. 单帧视觉流（RGB Frame）</div>
+            <p class="text-[var(--muted-foreground)] m-0">相机以 30 fps 产出单帧 <code>H×W×3</code>：一路实时回调给 <code>recorder</code> 压 H.264，另一路在推理触发瞬间按需取最新同步单帧发给策略。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+            <div class="font-semibold text-[var(--chart-1)] mb-1">2. 预测动作块（Action Chunk）</div>
+            <p class="text-[var(--muted-foreground)] m-0">Policy Server 返回 <code>H×D</code> 动作块，经 ZMQ 回到 <code>scheduler</code>，通过 <code>Pipe</code> 提交进 <code>TrajectoryBuffer</code> 做前缀拼接与平滑。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+            <div class="font-semibold text-[var(--chart-2)] mb-1">3. 单步伺服流（30/180 Hz）</div>
+            <p class="text-[var(--muted-foreground)] m-0">控制进程从缓冲逐拍弹出单步 <code>(q, v)</code>，经安全制动投影与 MIT 子步插值下发 CAN；实时状态 <code>qpos/mode</code> 经 <code>SHM</code> 回传主进程。</p>
+          </div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+            <div class="font-semibold text-[var(--foreground)] mb-1">4. 遥测与故障流</div>
+            <p class="text-[var(--muted-foreground)] m-0">每拍实际执行命令经 <code>mp.Queue</code> 写入 <code>rollout.jsonl</code>；硬件/跟踪异常统一经 <code>ErrPipe</code> 回传并触发急停保护。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 3: BEFORE VS AFTER ================= -->
+    <section id="panel-compare" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <!-- BEFORE -->
+        <div class="bg-[var(--card)] border rounded-xl p-4 space-y-3 tint-error">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-[var(--error)] m-0">重构前（当前 main 现状痛点）</h2>
+            <span class="text-xs px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--error)]">6 类主要耦合</span>
+          </div>
+
+          <div class="w-full overflow-x-auto">
+            <svg viewBox="0 0 460 320" class="w-full min-w-[380px] h-auto block">
+              <defs>
+                <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--error)" />
+                </marker>
+              </defs>
+
+              <!-- Cycle 1 -->
+              <rect x="14" y="14" width="185" height="66" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.5" />
+              <text x="106" y="36" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">config.py (418行)</text>
+              <text x="106" y="54" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">硬编码模型 + SDK校验</text>
+              <text x="106" y="70" text-anchor="middle" font-size="12" fill="var(--error)">双份 MIT 参数</text>
+
+              <rect x="260" y="14" width="186" height="66" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.5" />
+              <text x="353" y="36" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">leader.py (160行)</text>
+              <text x="353" y="54" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">塞了共用 JointLimits</text>
+              <text x="353" y="70" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">和 MotorFeedback</text>
+
+              <path d="M 199 38 C 225 22, 235 22, 260 38" fill="none" stroke="var(--error)" stroke-width="1.8" marker-end="url(#arr-red)" />
+              <path d="M 260 58 C 235 74, 225 74, 199 58" fill="none" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-red)" />
+              <text x="230" y="18" text-anchor="middle" font-size="12" font-weight="700" fill="var(--error)">循环依赖 1</text>
+
+              <!-- Cycle 2 -->
+              <rect x="14" y="114" width="192" height="84" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.5" />
+              <text x="110" y="136" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">robot.py (559行大杂烩)</text>
+              <text x="110" y="155" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">预检+驱动+IPC+代理</text>
+              <text x="110" y="172" text-anchor="middle" font-size="12" fill="var(--error)">+_control 实时循环 #1</text>
+              <text x="110" y="189" text-anchor="middle" font-size="12" fill="var(--error)">+_mit_params() 伪装</text>
+
+              <rect x="260" y="114" width="186" height="84" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.5" />
+              <text x="353" y="136" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">dual_control.py (529行)</text>
+              <text x="353" y="155" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">DualControl 状态机</text>
+              <text x="353" y="172" text-anchor="middle" font-size="12" fill="var(--error)">+dual_control 循环 #2</text>
+              <text x="353" y="189" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">与 _control 高度重复</text>
+
+              <path d="M 206 144 C 228 130, 238 130, 260 144" fill="none" stroke="var(--error)" stroke-width="1.8" marker-end="url(#arr-red)" />
+              <path d="M 260 166 C 238 180, 228 180, 206 166" fill="none" stroke="var(--error)" stroke-width="1.8" marker-end="url(#arr-red)" />
+              <text x="233" y="124" text-anchor="middle" font-size="12" font-weight="700" fill="var(--error)">循环依赖 2</text>
+
+              <!-- Runner & Recorder & Hardcodes -->
+              <rect x="14" y="218" width="210" height="86" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5" />
+              <text x="119" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">runner.py + recorder.py</text>
+              <text x="119" y="259" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">run() 与 _collect() 双套循环</text>
+              <text x="119" y="276" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">run_episode 穿插 trigger 分支</text>
+              <text x="119" y="293" text-anchor="middle" font-size="12" fill="var(--warning)">recorder 靠 self.dual 猜行为</text>
+
+              <rect x="236" y="218" width="210" height="86" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5" />
+              <text x="341" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">全链路硬编码散落</text>
+              <text x="341" y="259" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">6+1=7 自由度写死在 8 个文件</text>
+              <text x="341" y="276" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">双摄键写死在 4 个文件</text>
+              <text x="341" y="293" text-anchor="middle" font-size="12" fill="var(--warning)">每加模型改 config + serve</text>
+            </svg>
+          </div>
+        </div>
+
+        <!-- AFTER -->
+        <div class="bg-[var(--card)] border rounded-xl p-4 space-y-3 tint-success">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-[var(--success)] m-0">重构后（清晰解耦 + 即插即用）</h2>
+            <span class="text-xs px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--success)]">严格 DAG · 单一职责</span>
+          </div>
+
+          <div class="space-y-2.5 text-xs">
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--foreground)] mb-1">1. 消除循环依赖（锚点下沉）</div>
+              <p class="text-[var(--muted-foreground)] m-0">
+                <code>JointLimits</code>、<code>MITParams</code>、<code>RobotSpec</code> 下沉至 <code>core/types.py</code>；<code>MotorFeedback</code> 归位至 <code>robots/panthera/feedback.py</code>。零反向 import。
+              </p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--foreground)] mb-1">2. 合并单双臂实时控制循环</div>
+              <p class="text-[var(--muted-foreground)] m-0">
+                <code>control/loop.py</code> 统一托管定时器、MIT 子步插值、stale hold、Pipe RPC 与 <code>error_pipe</code>；<code>single_arm.py</code> 与 <code>dual_arm.py</code> 退化为纯状态机，可直接无进程单测。
+              </p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--foreground)] mb-1">3. 拆解 runner 与 recorder</div>
+              <p class="text-[var(--muted-foreground)] m-0">
+                推理调度抽为 <code>core/scheduler.py</code>；单/双臂合为 1 套 <code>SessionRunner</code> + 轻量 <code>RolloutHook / CollectionHook</code>；<code>Recorder</code> 改为显式参数 <code>strict_init / sync_events / camera_keys</code>。
+              </p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--foreground)] mb-1">4. 三大维度插件化 + 三层配置收敛</div>
+              <p class="text-[var(--muted-foreground)] m-0">
+                <code>policies/</code>、<code>cameras/</code>、<code>robots/</code> 各自通过 Registry 注册；已彻底移除旧 <code>deploy/panthera/</code> 目录，配置收敛为 <code>base/</code> + <code>model/</code> + <code>local/</code> 三层结构，外部脚本与测试直接导入 <code>deploy.core.*</code>。
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 4: EXTENSION SIMULATOR ================= -->
+    <section id="panel-extend" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold m-0">选择扩展场景，对比重构前后需要改动的文件</h2>
+          <div class="flex flex-wrap gap-2">
+            <button class="scenario-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)] cursor-pointer"
+                    aria-pressed="true" data-scenario="model">
+              场景 A：接入新模型（如 OpenWAM）
+            </button>
+            <button class="scenario-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)] cursor-pointer"
+                    aria-pressed="false" data-scenario="robot">
+              场景 B：接入新机型（如 7-DOF Franka / 双臂）
+            </button>
+            <button class="scenario-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)] cursor-pointer"
+                    aria-pressed="false" data-scenario="camera">
+              场景 C：扩展为 3 路异构相机（含新后端）
+            </button>
+          </div>
+        </div>
+
+        <div id="scenario-content" class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <!-- Populated by JS -->
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const NODE_DETAILS = {
+      core_runner: {
+        title: 'deploy/core/runner.py',
+        layer: 'L3 · 会话编排层',
+        replaces: '原 deploy/panthera/runner.py (409行) 中的 run() + _collect()',
+        io: '输入：相机单帧 + 状态快照 qpos + Trigger 事件 ｜ 输出：给 scheduler 触发推理、给 recorder 落盘、给 robot 发回合控制',
+        summary: '统一单臂（rollout / dry-run）与双臂（teleop / dagger）的多回合生命周期外壳，消除两套重复的资源启停、open_gripper、protected_cleanup 和交互提示逻辑。',
+        interfaces: [
+          'SessionRunner.run(mode, config, hook)',
+          'RolloutHook（标准推理 + 改写指令）',
+          'CollectionHook（触发器 + 评分 + finish/discard）'
+        ],
+        deps: ['core/config', 'core/scheduler', 'core/policy_client', 'core/recorder', 'core/trigger', 'cameras/manager', 'control/process']
+      },
+      core_scheduler: {
+        title: 'deploy/core/scheduler.py',
+        layer: 'L3 · 推理调度核',
+        replaces: '原 runner.py::run_episode() 中的异步/RTC 调度段落',
+        io: '输入：最新单帧 RGB + qpos + 缓冲游标 ｜ 输出：向 policy_client 提交 Obs+RTC；将返回的 Action Chunk (H×D) 写入控制进程',
+        summary: '抽离出纯净的 sync / async / RTC / prefill 调度状态机（pending, due, prefill_age, DelayBudget, 超时与 deadline 恢复），可脱离硬件纯单测。',
+        interfaces: [
+          'InferenceScheduler.tick(status, cameras, robot, client, recorder)',
+          'InferenceScheduler.cancel(client)'
+        ],
+        deps: ['core/trajectory (DelayBudget, JointMapping)']
+      },
+      core_policy_client: {
+        title: 'deploy/core/policy_client.py',
+        layer: 'L3 · 策略通信客户端',
+        replaces: '原 deploy/panthera/policy_client.py (275行)',
+        io: '发往 Server：N路单帧 (SHM/JPEG) + qpos + RTC 前缀 ｜ 收自 Server：Action Chunk (H×D)',
+        summary: '保留 ZMQ REQ + POSIX SHM 零拷贝 + 远程 JPEG 压缩，去掉两处硬编码：不再写死双摄压缩键，warmup 不再写死 7 维动作校验。',
+        interfaces: [
+          'PolicyClient(config, image_keys, action_dim)',
+          'submit(obs, rtc, seed, reuse_prefill)',
+          'poll(timeout_s) / cancel_pending() / warmup()'
+        ],
+        deps: ['core/types', 'pyzmq / msgpack / numpy']
+      },
+      core_serve: {
+        title: 'deploy/core/serve.py',
+        layer: 'L3 · 策略服务启动器',
+        replaces: '原 deploy/panthera/serve.py (78行)',
+        io: '输入：PolicyConfig ｜ 输出：通过 PolicyAdapter 生成 CLI/env 并 execv 拉起 FluxVLA serving',
+        summary: '彻底移除 if model == PI05 / OpenWAM 分支；通过 PolicyRegistry 动态调用对应 PolicyAdapter。',
+        interfaces: [
+          'policy_overrides(policy_cfg) -> (options, env)',
+          'build_serve_command(policy_cfg, executable, device, bind_host)'
+        ],
+        deps: ['core/config', 'policies/base (Registry)']
+      },
+      core_config: {
+        title: 'deploy/core/config.py',
+        layer: 'L3 · 通用配置加载器（base/ + local/）',
+        replaces: '原 deploy/panthera/config.py (418行)',
+        io: '输入：local/*.yaml (按段引用 ../base/*.yaml) + 环境变量 + --set ｜ 输出：完全展开、零 base 字段的强类型 DeployConfig',
+        summary: '按段递归展开 robot/cameras/trajectory/policy 各自的 base 并深合并覆盖项；落盘 parameters.json 前已彻底剥离 base 字段保证可复现；模型/SDK 校验分别委托给 PolicyAdapter 与 RobotAdapter。',
+        interfaces: [
+          'DeployConfig.load(path, overrides, environ)',
+          'DeployConfig.load_policy(path, overrides, environ)',
+          'DeployConfig.to_dict()  # 完全展开，绝不含 base'
+        ],
+        deps: ['core/types', 'policies/base', 'robots/base', 'cameras/base']
+      },
+      core_recorder: {
+        title: 'deploy/core/recorder.py',
+        layer: 'L3 · 遥测与视频录制',
+        replaces: '原 deploy/panthera/recorder.py (231行)',
+        io: '输入：30fps 相机单帧回调 + 30Hz 逐拍执行事件 + 推理观测 ｜ 输出：N路 video.mp4 + rollout.jsonl + episode_meta.json',
+        summary: '移除 self.dual 隐式猜测，改用显式 camera_keys / strict_init / sync_events 参数。',
+        interfaces: [
+          'Recorder(directory, config, camera_keys, strict_init, sync_events)',
+          'on_frame(key, rgb, meta) / event(**row) / finish() / discard()'
+        ],
+        deps: ['core/types (Telemetry Schema)', 'ffmpeg']
+      },
+      core_trigger: {
+        title: 'deploy/core/trigger.py',
+        layer: 'L3 · 人工输入触发器',
+        replaces: '原 deploy/panthera/trigger.py (109行)',
+        io: '输入：键盘/USB脚踏物理按键 ｜ 输出：takeover / handback / end_success / end_fail / discard / quit',
+        summary: '直接迁入 core/ 供任意机型的 DAgger / Teleop 会话复用。',
+        interfaces: ['InputTrigger (start / poll / paused / close)', 'make_trigger(config)'],
+        deps: ['标准库 (+ 可选 evdev)']
+      },
+      ctrl_process: {
+        title: 'deploy/control/process.py + ipc.py',
+        layer: 'L2 · 控制进程代理与 IPC',
+        replaces: '原 robot.py 中的 RobotProcess + Health + _STATE + protected_cleanup',
+        io: '向下发 Pipe RPC（Action Chunk / reserve / mode）｜ 向上读 SHM 状态快照与 Queue 逐拍遥测',
+        summary: '纯父进程代理：按 RobotSpec.total_dof 构造 SharedMemory；单双臂统一 error_pipe；对具体 SDK 零感知。',
+        interfaces: ['RobotProcess(config, adapter, dry_run)', 'snapshot() / reserve() / submit() / hold() / home()'],
+        deps: ['control/ipc', 'control/loop', 'robots/base']
+      },
+      ctrl_loop: {
+        title: 'deploy/control/loop.py',
+        layer: 'L2 · 统一实时伺服循环',
+        replaces: '合并原 robot._control() 与 dual_control.dual_control()',
+        io: '接收 Action Chunk (Pipe) ｜ 驱动控制器产出单步控制并回写状态快照 (SHM) + 遥测 (Queue)',
+        summary: '子进程唯一的实时循环：30/180 Hz 单调时钟、Pipe RPC 分发、feedback_stale 原地保位、统一异常回传与兜底 stop()。',
+        interfaces: ['run_control_loop(controller_factory, pipe, shm_name, lock, events, error_pipe)'],
+        deps: ['control/ipc', 'control/single_arm', 'control/dual_arm']
+      },
+      ctrl_arms: {
+        title: 'deploy/control/single_arm.py & dual_arm.py',
+        layer: 'L2 · 纯控制器状态机',
+        replaces: '原 robot._control 内联逻辑 + dual_control.DualControl',
+        io: '输入：Action Chunk (H×D) + 电机反馈 (q, v, τ) ｜ 输出：30/180Hz 安全单步目标 (q_cmd, v_cmd, τ)',
+        summary: '实现 ArmController 协议的纯状态机（零 multiprocessing/signal），支持无进程直接单测。',
+        interfaces: ['step_control(now_ns)', 'step_servo(sub_index, divisor)', 'handle_rpc(op, args, now_ns, next_tick)'],
+        deps: ['core/trajectory', 'core/types']
+      },
+      core_types: {
+        title: 'deploy/core/types.py',
+        layer: 'L1 · 底层原语与契约基座',
+        replaces: '原散落在 leader.py / config.py / robot.py / recorder.py 的基础定义',
+        io: '纯数据结构与 Schema 定义，供全模块向下依赖',
+        summary: 'N-DOF JointLimits、RobotSpec、统一 MITParams（彻底移除 _mit_params() 伪装）、ArmState、日志字段契约。',
+        interfaces: ['RobotSpec', 'JointLimits.intersection(*arms)', 'MITParams'],
+        deps: ['仅标准库 + numpy']
+      },
+      core_trajectory: {
+        title: 'deploy/core/trajectory.py',
+        layer: 'L1 · N-DOF 安全运动学与轨迹核',
+        replaces: '原 deploy/panthera/trajectory.py (322行)',
+        io: '输入：Action Chunk (H×D) 或人工目标 ｜ 输出：满足加速度与离散制动距离的单步 (q, v)',
+        summary: '将硬编码的 6/7 维参数化为 arm_dof / gripper_dof，保留全部安全投影与单调时钟预约不变量。',
+        interfaces: ['JointMapping / SafetyProjector / TeleopProjector', 'TrajectoryBuffer', 'DelayBudget'],
+        deps: ['core/types', 'numpy']
+      },
+      slot_policies: {
+        title: 'deploy/policies/ （多模型部署插槽）',
+        layer: '扩展插槽 1 · 仅部署侧适配',
+        replaces: '原 config.py 和 serve.py 中的模型特判分支',
+        io: '提供模型私有字段校验与 serve CLI 参数字典（不含任何模型权重或推理代码）',
+        summary: '每个 VLA 家族一个 ~45 行插件（pi05 / lingbot / openwam），通过 @register_policy 自动注册。',
+        interfaces: ['@register_policy(...)', 'default_options() / validate() / serve_overrides()'],
+        deps: ['policies/base', 'core/types']
+      },
+      slot_cameras: {
+        title: 'deploy/cameras/ （多相机插槽）',
+        layer: '扩展插槽 2 · 任意 N 路异构相机',
+        replaces: '原 deploy/panthera/cameras.py (硬编码 2 路 RealSense)',
+        io: '输出：N 路 RGB 单帧 (H×W×3) + 同步时间戳（给 runner 推理 & recorder 录像）',
+        summary: 'CameraHub 统一管理预热、新鲜度与跨镜头偏斜，采集驱动按 backend 注册（realsense / simulated / 未来 opencv·zed）。',
+        interfaces: ['@register_camera("realsense")', 'CameraStream', 'CameraHub.camera_keys / read_latest()'],
+        deps: ['cameras/base', '相机 SDK (延迟导入)']
+      },
+      slot_robots: {
+        title: 'deploy/robots/ （多机型插槽）',
+        layer: '扩展插槽 3 · 机械臂硬件适配',
+        replaces: '原 robot.py / leader.py / config.py 中的 Panthera 专属代码',
+        io: '输入：单步目标 (q, v, MIT τ) ｜ 输出：电机实时反馈 (q, v, τ, fault)',
+        summary: 'Panthera 专属的 SDK YAML、USB 预检、MotorFeedback、Follower/Leader 驱动全部收拢到 robots/panthera/。',
+        interfaces: ['@register_robot("panthera")', 'RobotAdapter', 'FollowerBackend / LeaderBackend'],
+        deps: ['robots/base', 'core/types', 'core/trajectory', '机械臂 SDK (延迟导入)']
+      },
+      cli_facade: {
+        title: 'deploy/scripts/panthera.sh 入口脚本',
+        layer: 'L4 · 入口与环境分发层',
+        replaces: '保持原有 CLI 命令，直调 deploy.core.serve / deploy.core.runner（旧 deploy/panthera/ 已删除）',
+        io: '按子命令选择 fluxvla 或 panthera 环境，透传 YAML 配置与 --set 覆写参数',
+        summary: '统一拉起 serve / check / dry-run / rollout / teleop / dagger，并自动落盘运行日志。',
+        interfaces: ['bash deploy/scripts/panthera.sh {serve|check|dry-run|rollout|teleop|dagger}'],
+        deps: ['core/serve', 'core/runner']
+      },
+      tools: {
+        title: 'deploy/tools/ 离线工具',
+        layer: 'L4 · 离线回放 / 导出 / 基准',
+        replaces: '原 bench_dual_arm / replay_action_smoothing / export_dagger_dataset',
+        io: '读取 rollout.jsonl + video.mp4 → 导出 LeRobot v2.1 数据集或平滑校验指标',
+        summary: '动态读取 parameters.json 中的 camera_keys / joint_names / fps，不再写死双摄与 7 关节。',
+        interfaces: ['replay_action_smoothing', 'export_dagger_dataset', 'bench_dual_arm'],
+        deps: ['core/types', 'core/trajectory', 'robots/panthera']
+      },
+      fluxvla_serve: {
+        title: 'FluxVLA serving/（不改动）',
+        layer: '主仓库只读边界',
+        replaces: '零修改',
+        io: '收 ZMQ 单帧+qpos+RTC → 返回 Action Chunk (H×D)',
+        summary: '本次重构严格不修改 fluxvla/engines/runners/serving/ 任何文件。',
+        interfaces: ['python -m fluxvla.engines.runners.serving.serve', 'ZMQ: get_status / predict_action'],
+        deps: ['无来自 deploy/ 的修改']
+      },
+      fluxvla_models: {
+        title: 'FluxVLA models/（不改动）',
+        layer: '主仓库只读边界',
+        replaces: '零修改',
+        io: 'GPU 前向推理：观测张量 → 动作块张量',
+        summary: '所有 VLA 模型架构、权重加载与推理加速均留在 FluxVLA 主仓库，完全不碰。',
+        interfaces: ['通过 serving 暴露推理能力'],
+        deps: ['与 deploy/ 进程隔离']
+      },
+      fluxvla_ext: {
+        title: '主仓库 scripts/ 与 test/',
+        layer: '外部调用方（仅更新 import 路径）',
+        replaces: '原 deploy.panthera.* 导入已切换为 deploy.core.*',
+        io: '直接导入 deploy.core.config / deploy.core.serve / deploy.core.policy_client',
+        summary: 'benchmark_panthera_pi05.py 与 test_panthera_serving.py 已直连新模块并全量通过。',
+        interfaces: ['DeployConfig.load_policy', 'PolicyClient', 'build_serve_command'],
+        deps: ['deploy/core/*']
+      }
+    };
+
+    const SCENARIOS = {
+      model: {
+        beforeCount: '需改 3~4 处核心文件',
+        afterCount: '仅新增 1 个文件 · 0 行核心改动',
+        beforeFiles: [
+          '修改 deploy/panthera/config.py（加字段 + 改 validate + 改 _read）',
+          '修改 deploy/panthera/serve.py（加 if policy.model == ... 分支）',
+          '新增 deploy/configs/xxx.yaml'
+        ],
+        afterFiles: [
+          { path: 'deploy/policies/openwam.py', tag: '新增 (~45行)', kind: 'add' },
+          { path: 'deploy/configs/openwam_panthera.yaml', tag: '新增配置', kind: 'add' },
+          { path: 'deploy/core/config.py · core/serve.py · core/runner.py', tag: '0 改动（锁定）', kind: 'lock' },
+          { path: 'fluxvla/* (主仓库)', tag: '0 改动（锁定）', kind: 'lock' }
+        ],
+        codeTitle: 'deploy/policies/openwam.py 示例骨架',
+        code: `@register_policy('PantheraOpenWAM')
+class OpenWAMAdapter:
+    def default_options(self):
+        return {'dit_quant': '', 'prompt_cache': None, 'urdf_path': None}
+
+    def validate(self, policy, trajectory):
+        if trajectory.rtc_method != 'none':
+            raise ValueError('PantheraOpenWAM does not support RTC')
+        if policy.dit_quant not in ('', 'none', 'fp8', 'int8'):
+            raise ValueError('Invalid dit_quant')
+
+    def serve_overrides(self, policy):
+        opts = {'inference_model.denoising_steps': policy.denoise_steps}
+        if policy.dit_quant:
+            opts['inference_model.dit_quant'] = policy.dit_quant
+        if policy.urdf_path:
+            opts['inference.dataset.urdf_path'] = policy.urdf_path
+        return opts, {}`
+      },
+      robot: {
+        beforeCount: '需改 8+ 个核心文件（全链路写死 6+1 维与 Panthera SDK）',
+        afterCount: '仅新增 1 个机型目录 · 0 行核心改动',
+        beforeFiles: [
+          '修改 config.py / trajectory.py / policy_client.py / runner.py 中所有 6/7 维校验',
+          '重写 robot.py 中的 SDKBackend / preflight / FollowerDriver',
+          '修改 export_dagger_dataset.py 硬编码的关节名与 robot_type'
+        ],
+        afterFiles: [
+          { path: 'deploy/robots/franka/adapter.py & driver.py', tag: '新增机型插件', kind: 'add' },
+          { path: 'deploy/configs/franka_pi05.yaml (robot.type: franka)', tag: '新增配置', kind: 'add' },
+          { path: 'deploy/core/* · deploy/control/loop.py · process.py', tag: '0 改动（按 RobotSpec 自适应）', kind: 'lock' },
+          { path: 'fluxvla/* (主仓库)', tag: '0 改动（锁定）', kind: 'lock' }
+        ],
+        codeTitle: 'deploy/robots/franka/adapter.py 示例骨架',
+        code: `@register_robot('franka')
+class FrankaAdapter:
+    def spec(self, robot_cfg):
+        return RobotSpec(
+            robot_type='franka',
+            arm_dof=7, gripper_dof=1,
+            joint_names=[f'panda_joint{i}' for i in range(1, 8)] + ['gripper'],
+        )
+
+    def load_limits(self, robot_cfg, dagger_cfg=None):
+        return JointLimits(lower=PANDA_LOWER, upper=PANDA_UPPER)
+
+    def preflight(self, robot_cfg, dagger_cfg=None):
+        check_fci_reachable(robot_cfg.robot_ip)
+
+    def create_follower(self, robot_cfg, dry_run):
+        return FrankaFollowerBackend(robot_cfg, dry_run)`
+      },
+      camera: {
+        beforeCount: '需改 5 个文件（cameras / config / policy_client / recorder / export）',
+        afterCount: '仅改 YAML（或新增 1 个后端文件）· 0 行核心改动',
+        beforeFiles: [
+          '修改 config.py（添加第 3 个 *_serial 字段）',
+          '修改 cameras.py（写死的 CAMERA_KEYS 二元组）',
+          '修改 policy_client.py（写死的 JPEG 压缩 key 列表）',
+          '修改 export_dagger_dataset.py（写死的双摄导出）'
+        ],
+        afterFiles: [
+          { path: 'deploy/configs/bimanual_3cam.yaml（配置 3 路 streams）', tag: '仅配 YAML', kind: 'add' },
+          { path: 'deploy/cameras/opencv.py（仅当引入新相机品牌时）', tag: '按需新增', kind: 'add' },
+          { path: 'cameras/manager.py · policy_client.py · recorder.py · export', tag: '0 改动（自动动态传播）', kind: 'lock' },
+          { path: 'fluxvla/* (主仓库)', tag: '0 改动（锁定）', kind: 'lock' }
+        ],
+        codeTitle: 'deploy/configs/local/bimanual_3cam.yaml（按段继承 ../base/*.yaml，rollout 保存时全量展开）',
+        code: `robot:
+  base: ../base/robot.yaml
+cameras:
+  base: ../base/cameras.yaml
+  streams:
+    cam_right_wrist:         # 深度合并：保留 base 里的 cam_high & cam_left_wrist，仅追加第 3 路
+      backend: opencv
+      device: /dev/video4
+      width: 640
+      height: 480
+      fps: 30
+trajectory:
+  base: ../base/trajectory.yaml
+policy:
+  base: ../base/policy.yaml`
+      }
+    };
+
+    function renderInspector(id) {
+      const info = NODE_DETAILS[id];
+      if (!info) return;
+      document.querySelectorAll('.arch-node').forEach(el => {
+        el.classList.toggle('selected', el.dataset.node === id);
+      });
+      const el = document.getElementById('node-inspector');
+      el.innerHTML = `
+        <div class="space-y-1 border-b border-[var(--border)] pb-3">
+          <div class="text-xs font-medium text-[var(--primary)]">${info.layer}</div>
+          <h3 class="text-sm font-bold text-[var(--foreground)] m-0 font-mono">${info.title}</h3>
+          <div class="text-xs text-[var(--muted-foreground)]">对应旧结构：${info.replaces}</div>
+        </div>
+        <div class="p-2.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+          <div class="text-xs font-semibold text-[var(--foreground)]">信息输入 / 输出（I/O）</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed m-0">${info.io}</p>
+        </div>
+        <div class="space-y-1.5">
+          <div class="text-xs font-semibold text-[var(--foreground)]">职责与解耦要点</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed m-0">${info.summary}</p>
+        </div>
+        <div class="space-y-1.5">
+          <div class="text-xs font-semibold text-[var(--foreground)]">核心接口 / 协议</div>
+          <ul class="m-0 pl-4 space-y-1 text-xs font-mono text-[var(--code-foreground)]">
+            ${info.interfaces.map(x => `<li>${x}</li>`).join('')}
+          </ul>
+        </div>
+        <div class="space-y-1.5">
+          <div class="text-xs font-semibold text-[var(--foreground)]">向下依赖（严格无环）</div>
+          <div class="flex flex-wrap gap-1.5">
+            ${info.deps.map(d => `<span class="text-xs font-mono px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)]">${d}</span>`).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderScenario(key) {
+      const s = SCENARIOS[key];
+      document.querySelectorAll('.scenario-btn').forEach(btn => {
+        btn.setAttribute('aria-pressed', btn.dataset.scenario === key ? 'true' : 'false');
+      });
+      const container = document.getElementById('scenario-content');
+      container.innerHTML = `
+        <div class="lg:col-span-5 space-y-3 min-w-0">
+          <div class="p-3 rounded-lg border tint-error space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-[var(--error)]">旧架构改动面</span>
+              <span class="text-xs font-medium text-[var(--error)]">${s.beforeCount}</span>
+            </div>
+            <ul class="m-0 pl-4 space-y-1 text-xs text-[var(--muted-foreground)]">
+              ${s.beforeFiles.map(f => `<li>${f}</li>`).join('')}
+            </ul>
+          </div>
+
+          <div class="p-3 rounded-lg border tint-success space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-[var(--success)]">新架构改动面</span>
+              <span class="text-xs font-medium text-[var(--success)]">${s.afterCount}</span>
+            </div>
+            <div class="space-y-1.5">
+              ${s.afterFiles.map(f => `
+                <div class="flex items-center justify-between gap-2 p-2 rounded bg-[var(--card)] border border-[var(--border)] text-xs">
+                  <span class="font-mono text-[var(--foreground)] break-all">${f.path}</span>
+                  <span class="shrink-0 px-2 py-0.5 rounded font-medium ${f.kind === 'add' ? 'tint-success text-[var(--success)] border' : 'bg-[var(--content)] text-[var(--muted-foreground)] border border-[var(--border)]'}">${f.tag}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="lg:col-span-7 space-y-2 min-w-0">
+          <div class="text-xs font-semibold text-[var(--foreground)]">${s.codeTitle}</div>
+          <pre class="code-box rounded-lg p-3 text-xs font-mono leading-relaxed overflow-x-auto m-0">${s.code.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>
+        </div>
+      `;
+    }
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll('.tab-btn').forEach(b => b.setAttribute('aria-selected', b === btn ? 'true' : 'false'));
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('hidden', p.id !== 'panel-' + target));
+      });
+    });
+
+    document.querySelectorAll('.arch-node').forEach(el => {
+      el.addEventListener('click', () => renderInspector(el.dataset.node));
+    });
+
+    document.querySelectorAll('.scenario-btn').forEach(btn => {
+      btn.addEventListener('click', () => renderScenario(btn.dataset.scenario));
+    });
+
+    renderInspector('core_runner');
+    renderScenario('model');
+  </script>
+</body>
+</html>

@@ -7,29 +7,30 @@ import sys
 import pytest
 import yaml
 
-from deploy.panthera.config import DEFAULT_CONFIG, DeployConfig, ROOT
-from deploy.panthera.serve import build_serve_command
+from deploy.core.config import CONFIGS_DIR, DeployConfig, ROOT
+from deploy.core.serve import build_serve_command
 
 LAUNCHER = ROOT / 'deploy/scripts/panthera.sh'
 
 
-@pytest.mark.parametrize('path', sorted(DEFAULT_CONFIG.parent.glob('*.yaml')))
+@pytest.mark.parametrize('path', [*sorted((CONFIGS_DIR / 'model').glob('*.yaml')),
+                                  *sorted((CONFIGS_DIR / 'local').glob('*.yaml'))])
 def test_profiles_and_check_without_runtime_imports(path, tmp_path, monkeypatch):
     cfg = DeployConfig.load(path)
-    assert Path(cfg.robot.robot_config).is_file()
+    assert Path(cfg.robot.driver['robot_config']).is_file()
     monkeypatch.setenv('PANTHERA_PYTHON', sys.executable)
     monkeypatch.setenv('FLUXVLA_PYTHON', '/unused')
     result = subprocess.run([LAUNCHER, 'check', '--config', os.path.relpath(path, tmp_path)],
                             cwd=tmp_path, check=True, capture_output=True, text=True)
-    assert cfg.robot.robot_config in result.stdout
+    assert cfg.robot.driver['robot_config'] in result.stdout
 
 
 def test_overrides():
-    cfg = DeployConfig.load(overrides=['trajectory.rtc_method=guidance', 'robot.joint_offsets=[1,2,3,4,5,6]'],
+    cfg = DeployConfig.load(overrides=['trajectory.rtc_method=guidance', 'robot.calibration.joint_offsets=[1,2,3,4,5,6]'],
                             environ={'RTC_METHOD': 'none', 'INFERENCE_MODE': 'async', 'RTC_USE_VJP': '1',
                                      'POLICY_ENDPOINT': 'ipc:///tmp/panthera.sock'})
     assert cfg.trajectory.rtc_method == 'guidance' and cfg.trajectory.rtc_use_vjp
-    assert cfg.robot.joint_offsets[-1] == 6
+    assert cfg.robot.calibration.joint_offsets[-1] == 6
     assert cfg.policy.endpoint.startswith('ipc:')
 
 
@@ -37,7 +38,7 @@ def test_overrides():
 def test_explicit_missing_sdk_root_is_respected(tmp_path, source):
     sdk_root = tmp_path / 'custom-sdk'
     env = {'SDK_ROOT': str(sdk_root)} if source == 'environment' else {}
-    overrides = [f'robot.sdk_root={sdk_root}'] if source == 'cli' else []
+    overrides = [f'robot.driver.sdk_root={sdk_root}'] if source == 'cli' else []
     with pytest.raises(FileNotFoundError) as error:
         DeployConfig.load(overrides=overrides, environ=env)
     assert Path(error.value.filename).is_relative_to(sdk_root)
@@ -47,7 +48,7 @@ def test_explicit_missing_sdk_root_is_respected(tmp_path, source):
     (None, 7, 7, True), (None, 6, 6, False), (None, 7, 6, False), (False, 7, 7, False),
 ])
 def test_legacy_gripper_config(tmp_path, flag, count, declared, accepted):
-    sdk = yaml.safe_load(Path(DeployConfig.load().robot.robot_config).read_text())
+    sdk = yaml.safe_load(Path(DeployConfig.load().robot.driver['robot_config']).read_text())
     robot = sdk['robot']
     robot.pop('gripper_installed', None)
     if flag is not None:
@@ -60,10 +61,10 @@ def test_legacy_gripper_config(tmp_path, flag, count, declared, accepted):
     path = tmp_path / 'Follower.yaml'
     path.write_text(yaml.safe_dump(sdk))
     if accepted:
-        assert DeployConfig.load(overrides=[f'robot.robot_config={path}']).robot.robot_config == str(path)
+        assert DeployConfig.load(overrides=[f'robot.driver.robot_config={path}']).robot.driver['robot_config'] == str(path)
     else:
         with pytest.raises(ValueError, match='requires a gripper'):
-            DeployConfig.load(overrides=[f'robot.robot_config={path}'])
+            DeployConfig.load(overrides=[f'robot.driver.robot_config={path}'])
 
 
 @pytest.mark.parametrize('model,method,message', [
@@ -92,19 +93,20 @@ def test_prefill_interval(interval, mode, model, valid):
 @pytest.mark.parametrize('model', ['PI05FlowMatchingRTCInference', 'PI05FlowMatchingInference'])
 @pytest.mark.parametrize('option', ['policy.param_dtype=bf16', 'policy.moe_backend=triton'])
 def test_accelerated_pi05_precision_and_backend(model, option):
-    with pytest.raises(ValueError, match='precision, denoise steps or MoE backend'):
+    with pytest.raises(ValueError, match='precision|Unknown policy options'):
         DeployConfig.load(overrides=[f'policy.model={model}', 'trajectory.rtc_method=none', option])
 
 
-@pytest.mark.parametrize('bad', ['robot.max_torque=[99,1,1,1,1,1]', 'robot.command_velocity=2',
-                                  'robot.command_acceleration=.nan', 'robot.gripper_open=200',
+@pytest.mark.parametrize('bad', ['robot.driver.max_torque=[99,1,1,1,1,1]', 'robot.motion.command_velocity=2',
+                                  'robot.motion.command_acceleration=.nan', 'robot.gripper.open=200',
                                   'robot.feedback_timeout_s=1', 'robot.control_hz=true',
-                                  'cameras.wrist_serial=153122074552', 'session.bogus=1',
+                                  f"cameras.streams.cam_left_wrist.serial={DeployConfig.load().cameras.streams['cam_high'].serial}",
+                                  'session.bogus=1',
                                   'trajectory.inference_mode=sync', 'trajectory.rtc_delay_steps=50',
                                   'policy.warmup_runs=0', 'robot.control_mode=mit',
-                                  'robot.servo_hz=100', 'robot.mit_kp=[-1,1,1,1,1,1]',
-                                  'robot.mit_gravity_torque_limit=[99,1,1,1,1,1]',
-                                  'robot.mit_friction_vel_threshold=0'])
+                                  'robot.servo_hz=100', 'robot.mit.kp=[-1,1,1,1,1,1]',
+                                  'robot.mit.gravity_torque_limit=[99,1,1,1,1,1]',
+                                  'robot.mit.friction_vel_threshold=0'])
 def test_invalid_config(bad):
     with pytest.raises(ValueError):
         DeployConfig.load(overrides=[bad])
@@ -122,7 +124,11 @@ def test_no_torch_cuda_or_model_imports():
 import sys
 for name in ('torch','triton','cuda','cupy','fluxvla','evdev','Panthera_lib'):
     sys.modules[name] = None
-from deploy.panthera import serve, config, trajectory, robot, cameras, recorder, policy_client, runner, leader, trigger, dual_control
+from deploy.core import types, config, trajectory, policy_client, serve, recorder, trigger, scheduler, runner
+from deploy.control import controller, ipc, loop, process, single_arm, dual_arm
+from deploy.cameras import base as cam_base, manager, realsense, simulated
+from deploy.policies import base as pol_base, pi05, lingbot
+from deploy.robots.panthera import adapter, preflight, feedback, follower, leader
 from deploy.tools import replay_action_smoothing, export_dagger_dataset, bench_dual_arm
 """], check=True)
 
@@ -161,7 +167,7 @@ def test_server_launcher_cli(tmp_path, monkeypatch, named):
     args = ['--config', profile.name, '--device', 'cuda:2', '--set', 'policy.endpoint=tcp://localhost:8000',
             '--set', 'policy.statistics=${ROOT}/stats.json',
             '--set', 'policy.tokenizer_root=/data/tokenizer'] if named else [profile.name]
-    launcher = [LAUNCHER, 'serve'] if named else [sys.executable, '-m', 'deploy.panthera.serve']
+    launcher = [LAUNCHER, 'serve'] if named else [sys.executable, '-m', 'deploy.core.serve']
     result = subprocess.run([*launcher, *args], cwd=tmp_path, check=True, capture_output=True, text=True)
     cmd, tokenizer, stats = json.loads(result.stdout.strip().splitlines()[-1])
     assert cmd[:3] == [sys.executable, '-m', 'fluxvla.engines.runners.serving.serve']
@@ -178,7 +184,7 @@ def test_server_launcher_cli(tmp_path, monkeypatch, named):
 
 
 def test_server_command_for_lingbot_ipc():
-    policy = DeployConfig.load_policy(DEFAULT_CONFIG.parent / 'lingbot_v2_panthera_30k_local.yaml',
+    policy = DeployConfig.load_policy(CONFIGS_DIR / 'model/lingbot_v2_async.yaml',
                                       overrides=['policy.endpoint=ipc:///tmp/policy.sock'])
     command, env = build_serve_command(policy, executable='python', device='cuda:1', bind_host='localhost')
     assert command[command.index('--host') + 1] == 'ipc:///tmp/policy.sock'
@@ -201,9 +207,9 @@ def test_server_command_for_pi05_variants(model):
 
 def _check_deploy_profile(backend, *, ipc_p95_ms, ipc_prefix, closed_loop_p95_ms, closed_loop_prefix,
                           overrides=()):
-    from deploy.panthera.trajectory import DelayBudget
+    from deploy.core.trajectory import DelayBudget
 
-    cfg = DeployConfig.load(DEFAULT_CONFIG.with_name('openpi_panthera_15000_async_kernel.yaml'),
+    cfg = DeployConfig.load(CONFIGS_DIR / 'model/pi05_async_kernel.yaml',
                             overrides=overrides, environ={})
     assert Path(cfg.policy.model_config).name == 'pi05_paligemma_panthera_rtc_kernel_inference.py'
     assert cfg.policy.kernel_backend == backend
@@ -541,16 +547,19 @@ def test_launcher_default_help_and_invalid_command(tmp_path, monkeypatch):
 
 def test_camera_manual_option_overrides_and_validation():
     cfg = DeployConfig.load(overrides=[
-        'cameras.head_exposure=160', 'cameras.head_gain=48', 'cameras.head_white_balance=6500',
-        'cameras.wrist_exposure=20000', 'cameras.wrist_gain=18', 'cameras.wrist_white_balance=5400',
-        'cameras.power_line_frequency=1',
+        'cameras.streams.cam_high.exposure=160', 'cameras.streams.cam_high.gain=48',
+        'cameras.streams.cam_high.white_balance=6500', 'cameras.streams.cam_high.power_line_frequency=1',
+        'cameras.streams.cam_left_wrist.exposure=20000', 'cameras.streams.cam_left_wrist.gain=18',
+        'cameras.streams.cam_left_wrist.white_balance=5400', 'cameras.streams.cam_left_wrist.power_line_frequency=1',
     ])
-    assert (cfg.cameras.head_exposure, cfg.cameras.head_gain, cfg.cameras.head_white_balance) == (160, 48, 6500)
-    assert (cfg.cameras.wrist_exposure, cfg.cameras.wrist_gain, cfg.cameras.wrist_white_balance) == (20000, 18, 5400)
-    assert cfg.cameras.power_line_frequency == 1
-    reset = DeployConfig.load(overrides=['cameras.head_exposure=null', 'cameras.wrist_white_balance=null'])
-    assert reset.cameras.head_exposure is None and reset.cameras.wrist_white_balance is None
-    for bad in ('cameras.head_exposure=0', 'cameras.wrist_gain=-1',
-                'cameras.head_white_balance=0', 'cameras.power_line_frequency=4'):
+    high, wrist = cfg.cameras.streams['cam_high'], cfg.cameras.streams['cam_left_wrist']
+    assert (high.exposure, high.gain, high.white_balance, high.power_line_frequency) == (160, 48, 6500, 1)
+    assert (wrist.exposure, wrist.gain, wrist.white_balance, wrist.power_line_frequency) == (20000, 18, 5400, 1)
+    reset = DeployConfig.load(overrides=[
+        'cameras.streams.cam_high.exposure=null', 'cameras.streams.cam_left_wrist.white_balance=null'])
+    assert reset.cameras.streams['cam_high'].exposure is None
+    assert reset.cameras.streams['cam_left_wrist'].white_balance is None
+    for bad in ('cameras.streams.cam_high.exposure=0', 'cameras.streams.cam_left_wrist.gain=-1',
+                'cameras.streams.cam_high.white_balance=0', 'cameras.streams.cam_high.power_line_frequency=4'):
         with pytest.raises(ValueError):
             DeployConfig.load(overrides=[bad])

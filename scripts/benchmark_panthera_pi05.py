@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import replace
 import gc
 import hashlib
 import json
@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from deploy.panthera.cameras import CAMERA_KEYS
-from deploy.panthera.config import DEFAULT_CONFIG, DeployConfig
-from deploy.panthera.serve import policy_overrides
+from deploy.core.types import CAMERA_KEYS
+from deploy.core.config import DEFAULT_CONFIG, DeployConfig
+from deploy.core.serve import policy_overrides
 
 SEED = 7
 BASE_STEPS = 10
@@ -249,7 +249,7 @@ def round_trip(policy, profile, host, obs, rtc, warmup, runs, *, transport=None,
                mode='full', expected_actions=None):
     import zmq
 
-    from deploy.panthera.policy_client import PolicyClient
+    from deploy.core.policy_client import PolicyClient
     from fluxvla.engines.runners.serving.zmq_server import create_policy_server
 
     server = create_policy_server(policy, host, 0)
@@ -395,7 +395,7 @@ def benchmark_policy(profile, device, args, obs, rtc, reference_obs, eager_refer
     policy = None
     try:
         policy, startup = load_policy(profile, device)
-        result = dict(profile=asdict(profile), metadata=dict(policy.metadata), startup=startup,
+        result = dict(profile=profile.to_dict(), metadata=dict(policy.metadata), startup=startup,
                       memory_after_load=memory(device))
         result['direct'] = measure_direct_modes(policy)
         references = reference_actions(policy, reference_obs, modes)

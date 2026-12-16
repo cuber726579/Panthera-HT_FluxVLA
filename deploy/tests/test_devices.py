@@ -1,4 +1,4 @@
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,10 +11,14 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from deploy.panthera.cameras import CAMERA_KEYS, Cameras
-from deploy.panthera.config import DeployConfig
-from deploy.panthera.recorder import Recorder
-from deploy.panthera.robot import Health, RobotProcess, FollowerDriver, SimulatedBackend, preflight
+from deploy.cameras import CameraHub as Cameras
+from deploy.control.ipc import Health
+from deploy.control.process import RobotProcess
+from deploy.core.config import DeployConfig
+from deploy.core.recorder import Recorder
+from deploy.core.types import CAMERA_KEYS
+from deploy.robots.panthera.follower import FollowerDriver, SimulatedBackend
+from deploy.robots.panthera.preflight import preflight
 
 
 class TracedBackend(SimulatedBackend):
@@ -26,13 +30,13 @@ class TracedBackend(SimulatedBackend):
         self.commands = []
         self.mit_commands = []
 
-    def send(self, target, velocity, homing):
+    def send_pos_vel(self, target, velocity, homing):
         self.q = target.copy()
         self.commands.append((float(target[0]), float(velocity[0]), homing))
 
     def send_mit(self, target7, vel7, params):
         self.q = target7.copy()
-        self.mit_commands.append((float(target7[0]), float(vel7[0]), list(params.follower_teleop_kp), float(vel7[6])))
+        self.mit_commands.append((float(target7[0]), float(vel7[0]), list(params.kp), float(vel7[6])))
 
     def feedback(self, q):
         if self.path.with_suffix('.fault').exists():
@@ -93,7 +97,7 @@ def test_single_arm_mit_all_and_pos_vel_modes(tmp_path, monkeypatch):
     robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
     try:
         robot.open_gripper()
-        assert robot.snapshot()['last_target'][6] == pytest.approx(cfg.robot.gripper_open)
+        assert robot.snapshot()['last_target'][6] == pytest.approx(cfg.robot.gripper.open)
         res, _, _ = robot.reserve(0)
         assert robot.submit(res, np.tile([.2]*6 + [.9], (50, 1)))
         until(lambda: robot.snapshot()['cursor'] >= 6)
@@ -107,7 +111,7 @@ def test_single_arm_mit_all_and_pos_vel_modes(tmp_path, monkeypatch):
     trace = json.loads(mit_path.read_text())
     assert trace['commands'] == []
     assert len(trace['mit_commands']) >= 6 * len(events)
-    assert all(kp == cfg.robot.mit_kp for _, _, kp, _ in trace['mit_commands'])
+    assert all(kp == cfg.robot.mit.kp for _, _, kp, _ in trace['mit_commands'])
     # Confirm mit_all supplies non-zero gripper velocity feedforward during gripper motion.
     g_vels = [gv for _, _, _, gv in trace['mit_commands']]
     assert any(gv > 1.0 for gv in g_vels) and any(gv < -1.0 for gv in g_vels)
@@ -134,7 +138,8 @@ def test_single_arm_mit_all_and_pos_vel_modes(tmp_path, monkeypatch):
 def test_serial_preflight_and_read_only_feedback():
     cfg = DeployConfig.load().robot
     sdk = {'param_file': 'motor_param/6dof_Panthera_params_follower.yaml'}
-    with patch('deploy.panthera.robot.sdk_serial_ports', return_value=['/fake']), patch('deploy.panthera.robot.subprocess.run') as run:
+    with patch('deploy.robots.panthera.preflight.sdk_serial_ports', return_value=['/fake']), \
+            patch('deploy.robots.panthera.preflight.subprocess.run') as run:
         run.return_value = SimpleNamespace(returncode=0, stdout='123', stderr='')
         with pytest.raises(RuntimeError, match='busy'):
             preflight(cfg, sdk)
@@ -146,7 +151,7 @@ def test_serial_preflight_and_read_only_feedback():
     fake.get_current_state_gripper.return_value = motors[-1]
     backend.start()
     np.testing.assert_array_equal(backend.feedback(None), 0)
-    backend.send(np.ones(7), np.ones(6), False)
+    backend.send_pos_vel(np.ones(7), np.ones(6), False)
     backend.stop()
     fake.Joint_Pos_Vel.assert_not_called()
     fake.gripper_control.assert_not_called()
@@ -159,8 +164,9 @@ def test_serial_preflight_and_read_only_feedback():
 
 
 def test_camera_age_skew_and_callback_isolation():
-    cfg = replace(DeployConfig.load().cameras, simulated=True, camera_warmup_frames=1,
-                  camera_width=16, camera_height=16)
+    base = DeployConfig.load().cameras
+    cfg = replace(base, simulated=True,
+                  streams={k: replace(s, warmup_frames=1, width=16, height=16) for k, s in base.streams.items()})
     gate = threading.Event()
     cameras = Cameras(cfg, on_frame=lambda *args: gate.wait(.5))
     try:
@@ -181,9 +187,9 @@ def test_camera_age_skew_and_callback_isolation():
 
 def test_recorder_encoder_queue_and_disk_failures(tmp_path):
     cfg = DeployConfig.load()
-    c = replace(cfg.cameras, camera_width=16, camera_height=16)
+    c = replace(cfg.cameras, streams={k: replace(s, width=16, height=16) for k, s in cfg.cameras.streams.items()})
     rc = replace(cfg.recorder, recording_queue_size=1)
-    r = Recorder(tmp_path / 'episode', rc, c, asdict(cfg))
+    r = Recorder(tmp_path / 'episode', rc, c, cfg.to_dict())
     key = CAMERA_KEYS[0]
     gate = threading.Event()
     arrived = threading.Event()
@@ -321,21 +327,26 @@ class FakeRealSense:
 
 
 def test_camera_manual_options_support_d435i_and_d405_and_cleanup_on_error():
+    base = DeployConfig.load().cameras
     cfg = replace(
-        DeployConfig.load().cameras,
-        camera_warmup_frames=2,
-        head_exposure=160, head_gain=48, head_white_balance=6500,
-        wrist_exposure=20000, wrist_gain=18, wrist_white_balance=5400,
-        power_line_frequency=1,
+        base,
+        streams={
+            'cam_high': replace(base.streams['cam_high'], warmup_frames=2,
+                                exposure=160, gain=48, white_balance=6500, power_line_frequency=1),
+            'cam_left_wrist': replace(base.streams['cam_left_wrist'], warmup_frames=2,
+                                      exposure=20000, gain=18, white_balance=5400, power_line_frequency=1),
+        },
     )
+    head_serial = cfg.streams['cam_high'].serial
+    wrist_serial = cfg.streams['cam_left_wrist'].serial
     head_depth = FakeSensor('Stereo Module', active_streams=(), is_color=False)
     head_rgb = FakeSensor('RGB Camera', active_streams=(FakeRealSense.stream.color,), is_color=True,
                           ranges={'exposure': (1, 10000), 'gain': (0, 128), 'white_balance': (2800, 6500)})
     wrist_stereo = FakeSensor('Stereo Module', active_streams=(FakeRealSense.stream.color,), is_color=False,
                               ranges={'exposure': (1, 165000), 'gain': (16, 248), 'white_balance': (2800, 6500)})
     rs = FakeRealSense(sensors_by_serial={
-        cfg.head_serial: [head_depth, head_rgb],
-        cfg.wrist_serial: [wrist_stereo],
+        head_serial: [head_depth, head_rgb],
+        wrist_serial: [wrist_stereo],
     })
     with patch.dict(sys.modules, pyrealsense2=rs):
         cameras = Cameras(cfg)
@@ -353,11 +364,11 @@ def test_camera_manual_options_support_d435i_and_d405_and_cleanup_on_error():
     ]
 
     # Out-of-range option raises actionable ValueError and cleans up already-started pipelines.
-    bad_cfg = replace(cfg, wrist_gain=5)
+    bad_cfg = replace(cfg, streams={**cfg.streams, 'cam_left_wrist': replace(cfg.streams['cam_left_wrist'], gain=5)})
     rs_bad = FakeRealSense(sensors_by_serial={
-        cfg.head_serial: [FakeSensor('RGB Camera', active_streams=(FakeRealSense.stream.color,), is_color=True)],
-        cfg.wrist_serial: [FakeSensor('Stereo Module', active_streams=(FakeRealSense.stream.color,),
-                                      ranges={'gain': (16, 248)})],
+        head_serial: [FakeSensor('RGB Camera', active_streams=(FakeRealSense.stream.color,), is_color=True)],
+        wrist_serial: [FakeSensor('Stereo Module', active_streams=(FakeRealSense.stream.color,),
+                                  ranges={'gain': (16, 248)})],
     })
     with patch.dict(sys.modules, pyrealsense2=rs_bad), pytest.raises(ValueError, match=r'min=16, max=248'):
         Cameras(bad_cfg)
@@ -365,7 +376,8 @@ def test_camera_manual_options_support_d435i_and_d405_and_cleanup_on_error():
 
 
 def test_hardware_frame_numbers_and_partial_camera_start():
-    config = replace(DeployConfig.load().cameras, camera_warmup_frames=3)
+    base = DeployConfig.load().cameras
+    config = replace(base, streams={k: replace(s, warmup_frames=3) for k, s in base.streams.items()})
     rs = FakeRealSense(gap=True)
     gaps = []
     with patch.dict(sys.modules, pyrealsense2=rs):
@@ -375,7 +387,7 @@ def test_hardware_frame_numbers_and_partial_camera_start():
         finally:
             cameras.close()
     assert all(p.stop_calls == 1 for p in rs.pipelines)
-    rs = FakeRealSense(fail_start=config.wrist_serial)
+    rs = FakeRealSense(fail_start=config.streams['cam_left_wrist'].serial)
     with patch.dict(sys.modules, pyrealsense2=rs), pytest.raises(RuntimeError, match='start failure'):
         Cameras(config)
     assert rs.pipelines[0].stop_calls == 1
@@ -383,9 +395,9 @@ def test_hardware_frame_numbers_and_partial_camera_start():
 
 @pytest.mark.parametrize('exit_home,interrupted', [(False, False), (False, True), (True, False), (True, True)])
 def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_home, interrupted):
-    from deploy.panthera.runner import run
+    from deploy.core.runner import run
 
-    cfg = DeployConfig.load(overrides=[f'robot.return_to_zero_on_exit={int(exit_home)}', 'robot.control_mode=pos_vel'])
+    cfg = DeployConfig.load(overrides=[f'robot.homing.on_exit={int(exit_home)}', 'robot.control_mode=pos_vel'])
     path = tmp_path / 'commands.json'
     monkeypatch.setenv('SIM_TRACE', str(path))
     robot = RobotProcess(cfg, dry_run=True, backend_factory=TracedBackend)
@@ -397,9 +409,9 @@ def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_ho
             raise KeyboardInterrupt
 
     try:
-        with patch('deploy.panthera.runner.run_episode', side_effect=episode), patch('deploy.panthera.robot.RobotProcess', return_value=robot), \
-                patch('deploy.panthera.policy_client.PolicyClient') as client, patch('deploy.panthera.runner.Cameras'), \
-                patch('deploy.panthera.recorder.Recorder'), patch.object(robot, 'home', wraps=robot.home) as home:
+        with patch('deploy.core.runner.run_episode', side_effect=episode), patch('deploy.core.runner.RobotProcess', return_value=robot), \
+                patch('deploy.core.runner.PolicyClient') as client, patch('deploy.core.runner.CameraHub'), \
+                patch('deploy.core.runner.Recorder'), patch.object(robot, 'home', wraps=robot.home) as home:
             client.return_value.action_horizon = 50
             run('dry-run', cfg, interactive=False)
             home.assert_not_called()  # The one close transition owns single-episode shutdown.
@@ -410,7 +422,7 @@ def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_ho
     assert len(transitions) >= 2
     q, v = transitions.T
     assert abs(v[-1]) < 1e-9
-    assert max(abs(np.diff(v))) <= cfg.robot.command_acceleration/cfg.robot.control_hz + 1e-9
+    assert max(abs(np.diff(v))) <= cfg.robot.motion.command_acceleration/cfg.robot.control_hz + 1e-9
     if exit_home:
         assert abs(q[-1]) < 1e-9
     else:
@@ -419,7 +431,7 @@ def test_normal_or_interrupted_episode_stops_once(tmp_path, monkeypatch, exit_ho
 
 @pytest.mark.parametrize('source', ['motor', 'camera'])
 def test_run_preserves_original_fault_and_skips_home(tmp_path, monkeypatch, source):
-    from deploy.panthera.runner import run
+    from deploy.core.runner import run
 
     cfg = DeployConfig.load(overrides=['robot.control_mode=pos_vel'])
     path = tmp_path / 'commands.json'
@@ -442,9 +454,9 @@ def test_run_preserves_original_fault_and_skips_home(tmp_path, monkeypatch, sour
             raise
 
     try:
-        with patch('deploy.panthera.runner.run_episode', side_effect=episode), patch('deploy.panthera.robot.RobotProcess', return_value=robot), \
-                patch('deploy.panthera.policy_client.PolicyClient') as client, patch('deploy.panthera.runner.Cameras') as cameras, \
-                patch('deploy.panthera.recorder.Recorder') as recorder, patch.object(robot, 'home', wraps=robot.home) as home:
+        with patch('deploy.core.runner.run_episode', side_effect=episode), patch('deploy.core.runner.RobotProcess', return_value=robot), \
+                patch('deploy.core.runner.PolicyClient') as client, patch('deploy.core.runner.CameraHub') as cameras, \
+                patch('deploy.core.runner.Recorder') as recorder, patch.object(robot, 'home', wraps=robot.home) as home:
             client.return_value.action_horizon = 50
             cameras.return_value.health.side_effect = RuntimeError('lost camera')
             cameras.return_value.close.side_effect = OSError('camera cleanup failed')
@@ -470,11 +482,11 @@ def test_run_preserves_original_fault_and_skips_home(tmp_path, monkeypatch, sour
 class GripperTracedBackend(SimulatedBackend):
     def __init__(self, config, dry_run, sdk):
         super().__init__(config, dry_run, sdk)
-        self.initial = np.array([.1, .2, 0., 0., 0., 0., config.gripper_closed])
+        self.initial = np.array([.1, .2, 0., 0., 0., 0., config.gripper.closed])
         self.path = Path(os.environ['SIM_TRACE'])
         self.commands = []
 
-    def send(self, target, velocity, homing):
+    def send_pos_vel(self, target, velocity, homing):
         self.commands.append((target.tolist(), velocity.tolist(), bool(homing)))
 
     def stop(self):
@@ -489,13 +501,13 @@ def test_open_gripper_uses_non_homing_send_and_keeps_joints_fixed(tmp_path, monk
     try:
         robot.open_gripper()
         snap = robot.snapshot()
-        assert snap['measured'][6] == pytest.approx(cfg.robot.gripper_open)
-        assert snap['last_target'][6] == pytest.approx(cfg.robot.gripper_open)
+        assert snap['measured'][6] == pytest.approx(cfg.robot.gripper.open)
+        assert snap['last_target'][6] == pytest.approx(cfg.robot.gripper.open)
         np.testing.assert_allclose(snap['last_target'][:6], [.1, .2, 0., 0., 0., 0.], atol=1e-9)
         robot.home()
         home_snap = robot.snapshot()
         np.testing.assert_allclose(home_snap['last_target'][:6], np.zeros(6), atol=1e-9)
-        assert home_snap['last_target'][6] == pytest.approx(cfg.robot.gripper_open)
+        assert home_snap['last_target'][6] == pytest.approx(cfg.robot.gripper.open)
     finally:
         robot.close(return_to_zero=False)
     commands = json.loads(path.read_text())
@@ -503,10 +515,10 @@ def test_open_gripper_uses_non_homing_send_and_keeps_joints_fixed(tmp_path, monk
     homing = [c for c in commands if c[2]]
     assert non_homing and homing
     grip = [c[0][6] for c in non_homing]
-    assert grip[0] < grip[-1] == pytest.approx(cfg.robot.gripper_open)
-    max_step = cfg.robot.max_gripper_step * abs(cfg.robot.gripper_open - cfg.robot.gripper_closed)
+    assert grip[0] < grip[-1] == pytest.approx(cfg.robot.gripper.open)
+    max_step = cfg.robot.gripper.max_step * abs(cfg.robot.gripper.open - cfg.robot.gripper.closed)
     assert max(abs(b - a) for a, b in zip(grip, grip[1:])) <= max_step + 1e-9
     for target, vel, _ in non_homing:
         np.testing.assert_allclose(target[:6], [.1, .2, 0., 0., 0., 0.], atol=1e-9)
         np.testing.assert_allclose(vel, np.zeros(6), atol=1e-9)
-    assert all(c[0][6] == pytest.approx(cfg.robot.gripper_open) for c in homing)
+    assert all(c[0][6] == pytest.approx(cfg.robot.gripper.open) for c in homing)

@@ -1,0 +1,385 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 888" width="1120" height="888" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif'>
+  <rect x="0" y="0" width="1120" height="888" rx="16" fill="#0f1115" stroke="#2c323f" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1118" height="56" rx="15" fill="#161920"/>
+  <line x1="0" y1="56" x2="1120" y2="56" stroke="#2c323f" stroke-width="1"/>
+  <text x="20" y="25" font-size="15" font-weight="700" fill="#f1f5f9">deploy/ 目标分层架构与严格 DAG 依赖图（After）</text>
+  <text x="20" y="45" font-size="12" fill="#94a3b8">每个模块内含功能图标，所有跨层与跨进程连线均标注传递的数据形态（严格无环 · 零 torch 导入）</text>
+  <rect x="620" y="16" width="79" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="633" cy="28" r="4" fill="#34d399"/><text x="643" y="32" font-size="11.5" fill="#cbd5e1">单帧 RGB</text>
+  <rect x="707" y="16" width="109" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="720" cy="28" r="4" fill="#60a5fa"/><text x="730" y="32" font-size="11.5" fill="#cbd5e1">Action Chunk</text>
+  <rect x="824" y="16" width="123" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="837" cy="28" r="4" fill="#f59e0b"/><text x="847" y="32" font-size="11.5" fill="#cbd5e1">单步指令 / qpos</text>
+  <rect x="955" y="16" width="147" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="968" cy="28" r="4" fill="#a78bfa"/><text x="978" y="32" font-size="11.5" fill="#cbd5e1">配置 / RPC / execv</text>
+  <g transform="translate(0, 60)">
+
+            <defs>
+              <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8" />
+              </marker>
+              <marker id="arr-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#a78bfa" />
+              </marker>
+              <marker id="arr-success" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399" />
+              </marker>
+              <marker id="arr-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#60a5fa" />
+              </marker>
+              <marker id="arr-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b" />
+              </marker>
+              <marker id="arr-c3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399" />
+              </marker>
+            </defs>
+
+            <!-- Outer boundary: deploy/ -->
+            <rect x="8" y="8" width="760" height="804" rx="14" fill="#161920" stroke="#2c323f" stroke-width="1.5" />
+            <text x="24" y="30" font-size="13" font-weight="700" fill="#f1f5f9">deploy/ （本次重构范围 · 100% 内部收敛 · 零 torch 依赖）</text>
+
+            <!-- Outer boundary: FluxVLA untouched -->
+            <rect x="920" y="8" width="192" height="804" rx="14" fill="#161920" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5" />
+            <text x="934" y="30" font-size="13" font-weight="700" fill="#94a3b8">FluxVLA 主仓库</text>
+            <text x="934" y="48" font-size="12" fill="#94a3b8">（只读边界 · 零改动）</text>
+
+            <!-- ============ L4: Entrypoints ============ -->
+            <rect x="20" y="44" width="736" height="78" rx="10" fill="#1c2028" stroke="#2c323f" stroke-width="1" />
+            <text x="32" y="62" font-size="12" font-weight="600" fill="#94a3b8">L4 · 入口与离线工具层</text>
+
+            <!-- Node: cli_facade -->
+            <g class="arch-node" data-node="cli_facade">
+              <rect class="node-bg" x="32" y="70" width="384" height="44" rx="8" fill="#2a2b3d" stroke="#a78bfa" stroke-width="1.3" />
+              <!-- Mini icon: terminal >_ -->
+              <rect x="44" y="80" width="28" height="24" rx="4" fill="#161920" stroke="#a78bfa" stroke-width="1.2" />
+              <polyline points="50,88 55,92 50,96" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              <line x1="58" y1="96" x2="66" y2="96" stroke="#a78bfa" stroke-width="1.6" stroke-linecap="round" />
+              <text x="84" y="89" font-size="12" font-weight="700" fill="#f1f5f9">deploy/scripts/panthera.sh</text>
+              <text x="84" y="106" font-size="12" fill="#94a3b8">双环境分发 · 直调 core.serve / core.runner</text>
+            </g>
+
+            <!-- Node: tools -->
+            <g class="arch-node" data-node="tools">
+              <rect class="node-bg" x="430" y="70" width="314" height="44" rx="8" fill="#2a2b3d" stroke="#a78bfa" stroke-width="1.3" />
+              <!-- Mini icon: bar chart / wrench -->
+              <rect x="442" y="80" width="28" height="24" rx="4" fill="#161920" stroke="#a78bfa" stroke-width="1.2" />
+              <rect x="447" y="93" width="4" height="7" fill="#a78bfa" />
+              <rect x="454" y="88" width="4" height="12" fill="#a78bfa" />
+              <rect x="461" y="84" width="4" height="16" fill="#a78bfa" />
+              <text x="482" y="89" font-size="12" font-weight="700" fill="#f1f5f9">deploy/tools/</text>
+              <text x="482" y="106" font-size="12" fill="#94a3b8">replay · export · bench 离线工具</text>
+            </g>
+
+            <!-- Arrow L4 -> L3 -->
+            <line x1="224" y1="122" x2="224" y2="156" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arr-primary)" />
+            <line x1="586" y1="122" x2="586" y2="156" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arr-primary)" />
+            <rect x="242" y="128" width="186" height="22" rx="11" fill="#1c2028" stroke="#a78bfa" stroke-width="1" />
+            <text x="335" y="143" text-anchor="middle" font-size="12" font-weight="600" fill="#a78bfa">YAML 配置 / --set / 运行模式</text>
+
+            <!-- ============ L3: deploy/core/ ============ -->
+            <rect x="20" y="156" width="736" height="214" rx="10" fill="#202835" stroke="#41608a" stroke-width="1.2" />
+            <text x="32" y="176" font-size="12" font-weight="700" fill="#60a5fa">L3 · deploy/core/ （通用会话编排与调度 · 与机型 / 模型 / 相机解耦）</text>
+
+            <!-- Row 1: config, runner, scheduler, policy_client (rightmost facing ZMQ!) -->
+            <!-- core_config -->
+            <g class="arch-node" data-node="core_config">
+              <rect class="node-bg" x="32" y="186" width="168" height="82" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: YAML doc + check badge -->
+              <rect x="86" y="194" width="30" height="26" rx="3" fill="#161920" stroke="#60a5fa" stroke-width="1.2" />
+              <line x1="91" y1="201" x2="108" y2="201" stroke="#94a3b8" stroke-width="1.4" />
+              <line x1="91" y1="207" x2="111" y2="207" stroke="#94a3b8" stroke-width="1.4" />
+              <line x1="91" y1="213" x2="104" y2="213" stroke="#94a3b8" stroke-width="1.4" />
+              <circle cx="118" cy="216" r="7" fill="#34d399" />
+              <polyline points="114.5,216 117,218.5 121.5,213.5" fill="none" stroke="#0f1115" stroke-width="1.6" stroke-linecap="round" />
+              <text x="116" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">config.py</text>
+              <text x="116" y="258" text-anchor="middle" font-size="12" fill="#94a3b8">base/model/local 展开</text>
+            </g>
+
+            <!-- core_runner -->
+            <g class="arch-node selected" data-node="core_runner">
+              <rect class="node-bg" x="212" y="186" width="168" height="82" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: multi-episode loop (Ep -> Home -> Ep) -->
+              <rect x="250" y="194" width="30" height="18" rx="3" fill="#233247" stroke="#60a5fa" stroke-width="1.1" />
+              <text x="265" y="207" text-anchor="middle" font-size="12" fill="#60a5fa">Ep</text>
+              <path d="M 282 203 L 304 203" stroke="#60a5fa" stroke-width="1.4" marker-end="url(#arr-c1)" />
+              <rect x="307" y="194" width="32" height="18" rx="3" fill="#161920" stroke="#f59e0b" stroke-width="1.1" />
+              <path d="M 323 213 C 323 224, 265 224, 265 213" fill="none" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#arr-muted)" />
+              <text x="296" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">runner.py</text>
+              <text x="296" y="258" text-anchor="middle" font-size="12" fill="#94a3b8">统一多回合 Session</text>
+            </g>
+
+            <!-- core_scheduler -->
+            <g class="arch-node" data-node="core_scheduler">
+              <rect class="node-bg" x="392" y="186" width="168" height="82" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: RTC overlapping action chunks -->
+              <rect x="416" y="195" width="72" height="10" rx="2" fill="#543e1a" stroke="#f59e0b" stroke-width="1" />
+              <rect x="454" y="208" width="84" height="10" rx="2" fill="#2b405d" stroke="#60a5fa" stroke-width="1" />
+              <line x1="454" y1="192" x2="454" y2="221" stroke="#f87171" stroke-width="1.3" stroke-dasharray="2 2" />
+              <text x="476" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">scheduler.py</text>
+              <text x="476" y="258" text-anchor="middle" font-size="12" fill="#94a3b8">Async / RTC 块调度</text>
+            </g>
+
+            <!-- core_policy_client -->
+            <g class="arch-node" data-node="core_policy_client">
+              <rect class="node-bg" x="572" y="186" width="172" height="82" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: packet encode SHM/JPEG + socket -->
+              <rect x="606" y="195" width="38" height="22" rx="3" fill="#1b3733" stroke="#34d399" stroke-width="1.1" />
+              <circle cx="617" cy="204" r="3.5" fill="#34d399" />
+              <polyline points="610,213 622,206 632,213 640,208" fill="none" stroke="#34d399" stroke-width="1.2" />
+              <line x1="646" y1="206" x2="668" y2="206" stroke="#60a5fa" stroke-width="1.5" marker-end="url(#arr-c1)" />
+              <rect x="671" y="196" width="36" height="20" rx="3" fill="#233247" stroke="#60a5fa" stroke-width="1.1" />
+              <line x1="677" y1="203" x2="701" y2="203" stroke="#60a5fa" stroke-width="1.4" />
+              <line x1="677" y1="209" x2="696" y2="209" stroke="#60a5fa" stroke-width="1.4" />
+              <text x="658" y="241" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">policy_client.py</text>
+              <text x="658" y="258" text-anchor="middle" font-size="12" fill="#94a3b8">ZMQ · SHM / JPEG 打包</text>
+            </g>
+
+            <!-- Row 2: recorder, trigger, serve (rightmost facing serving/serve.py!) -->
+            <!-- core_recorder -->
+            <g class="arch-node" data-node="core_recorder">
+              <rect class="node-bg" x="32" y="280" width="232" height="78" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: filmstrip + jsonl cylinder -->
+              <rect x="48" y="294" width="38" height="26" rx="3" fill="#161920" stroke="#34d399" stroke-width="1.2" />
+              <line x1="56" y1="294" x2="56" y2="320" stroke="#34d399" stroke-width="1" />
+              <line x1="78" y1="294" x2="78" y2="320" stroke="#34d399" stroke-width="1" />
+              <polygon points="64,301 73,307 64,313" fill="#34d399" />
+              <rect x="48" y="326" width="38" height="18" rx="3" fill="#161920" stroke="#94a3b8" stroke-width="1" />
+              <line x1="54" y1="333" x2="80" y2="333" stroke="#94a3b8" stroke-width="1.2" />
+              <line x1="54" y1="339" x2="72" y2="339" stroke="#94a3b8" stroke-width="1.2" />
+              <text x="100" y="314" font-size="12" font-weight="700" fill="#f1f5f9">recorder.py</text>
+              <text x="100" y="333" font-size="12" fill="#94a3b8">N路 H.264 视频 + JSONL</text>
+            </g>
+
+            <!-- core_trigger -->
+            <g class="arch-node" data-node="core_trigger">
+              <rect class="node-bg" x="278" y="280" width="224" height="78" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: [Space] keycap + pedal -->
+              <rect x="292" y="297" width="46" height="18" rx="4" fill="#161920" stroke="#fbbf24" stroke-width="1.2" />
+              <line x1="304" y1="309" x2="326" y2="309" stroke="#fbbf24" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M 296 338 L 310 324 L 336 334 L 336 340 L 296 340 Z" fill="#443a21" stroke="#fbbf24" stroke-width="1.2" />
+              <text x="350" y="314" font-size="12" font-weight="700" fill="#f1f5f9">trigger.py</text>
+              <text x="350" y="333" font-size="12" fill="#94a3b8">键盘 / 脚踏接管事件</text>
+            </g>
+
+            <!-- core_serve -->
+            <g class="arch-node" data-node="core_serve">
+              <rect class="node-bg" x="516" y="280" width="228" height="78" rx="8" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+              <!-- Mini sketch: rocket / execv launch -->
+              <circle cx="546" cy="319" r="18" fill="#2a293f" stroke="#a78bfa" stroke-width="1.2" />
+              <polygon points="541,311 555,319 541,327" fill="#a78bfa" />
+              <text x="576" y="314" font-size="12" font-weight="700" fill="#f1f5f9">serve.py</text>
+              <text x="576" y="333" font-size="12" fill="#94a3b8">拼装 CLI 参数并拉起服务</text>
+            </g>
+
+            <!-- Arrows L3 <-> L2 (with explicit data pills!) -->
+            <line x1="210" y1="370" x2="210" y2="416" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arr-c1)" />
+            <rect x="44" y="381" width="290" height="24" rx="12" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1" />
+            <text x="189" y="397" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">↓ Action Chunk (H×D) / reserve / 模式切换</text>
+
+            <line x1="560" y1="416" x2="560" y2="370" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arr-c2)" />
+            <rect x="404" y="381" width="318" height="24" rx="12" fill="#1c2028" stroke="#f59e0b" stroke-width="1.1" />
+            <text x="563" y="397" text-anchor="middle" font-size="12" font-weight="600" fill="#f59e0b">↑ 状态快照 qpos (SHM) + 逐拍遥测 (Queue)</text>
+
+            <!-- ============ L2: deploy/control/ ============ -->
+            <rect x="20" y="416" width="736" height="114" rx="10" fill="#2b2926" stroke="#866328" stroke-width="1.2" />
+            <text x="32" y="436" font-size="12" font-weight="700" fill="#f59e0b">L2 · deploy/control/ （独立实时控制进程框架 · 合并单双臂循环）</text>
+
+            <!-- ctrl_process -->
+            <g class="arch-node" data-node="ctrl_process">
+              <rect class="node-bg" x="32" y="446" width="186" height="74" rx="8" fill="#1c2028" stroke="#f59e0b" stroke-width="1.3" />
+              <!-- Mini sketch: IPC pipes + SHM block -->
+              <rect x="52" y="454" width="42" height="12" rx="3" fill="#2d2b43" stroke="#a78bfa" stroke-width="1" />
+              <line x1="94" y1="460" x2="148" y2="460" stroke="#a78bfa" stroke-width="1.5" marker-start="url(#arr-primary)" marker-end="url(#arr-primary)" />
+              <rect x="150" y="454" width="48" height="12" rx="3" fill="#3e311c" stroke="#f59e0b" stroke-width="1" />
+              <text x="125" y="490" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">process.py + ipc.py</text>
+              <text x="125" y="508" text-anchor="middle" font-size="12" fill="#94a3b8">父进程代理 &amp; SHM/Pipe</text>
+            </g>
+
+            <!-- Arrow process -> loop -->
+            <line x1="218" y1="483" x2="246" y2="483" stroke="#a78bfa" stroke-width="1.5" marker-start="url(#arr-primary)" marker-end="url(#arr-primary)" />
+
+            <!-- ctrl_loop -->
+            <g class="arch-node" data-node="ctrl_loop">
+              <rect class="node-bg" x="246" y="446" width="214" height="74" rx="8" fill="#1c2028" stroke="#f59e0b" stroke-width="1.3" />
+              <!-- Mini sketch: 30/180 Hz clock pulse wave -->
+              <polyline points="274,468 286,468 286,455 300,455 300,468 314,468 314,455 328,455 328,468 342,468 342,455 356,455 356,468 370,468"
+                        fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-linejoin="round" />
+              <text x="382" y="466" font-size="12" font-weight="600" fill="#f59e0b">180Hz</text>
+              <text x="353" y="490" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">loop.py (唯一实时循环)</text>
+              <text x="353" y="508" text-anchor="middle" font-size="12" fill="#94a3b8">时钟节拍 · Stale 保位 · 停机</text>
+            </g>
+
+            <!-- Arrow loop -> arms -->
+            <line x1="460" y1="483" x2="486" y2="483" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arr-c2)" />
+
+            <!-- ctrl_arms -->
+            <g class="arch-node" data-node="ctrl_arms">
+              <rect class="node-bg" x="486" y="446" width="258" height="74" rx="8" fill="#1c2028" stroke="#f59e0b" stroke-width="1.3" />
+              <!-- Mini sketch: 4-state FSM (POLICY -> ALIGN -> HUMAN -> HOLD) -->
+              <circle cx="526" cy="462" r="7" fill="#283c56" stroke="#60a5fa" stroke-width="1.2" />
+              <line x1="533" y1="462" x2="572" y2="462" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arr-muted)" />
+              <circle cx="582" cy="462" r="7" fill="#4f4221" stroke="#fbbf24" stroke-width="1.2" />
+              <line x1="589" y1="462" x2="628" y2="462" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arr-muted)" />
+              <circle cx="638" cy="462" r="7" fill="#1e483e" stroke="#34d399" stroke-width="1.2" />
+              <line x1="645" y1="462" x2="684" y2="462" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arr-muted)" />
+              <circle cx="694" cy="462" r="7" fill="#4e2f34" stroke="#f87171" stroke-width="1.2" />
+              <text x="615" y="490" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">single_arm.py | dual_arm.py</text>
+              <text x="615" y="508" text-anchor="middle" font-size="12" fill="#94a3b8">纯状态机（POLICY ⇄ HUMAN ⇄ HOLD）</text>
+            </g>
+
+            <!-- Arrow L2 -> L1 -->
+            <line x1="388" y1="530" x2="388" y2="564" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arr-c2)" />
+            <rect x="210" y="535" width="356" height="22" rx="11" fill="#1c2028" stroke="#f59e0b" stroke-width="1" />
+            <text x="388" y="550" text-anchor="middle" font-size="12" font-weight="600" fill="#f59e0b">Action Chunk (H×D) → 离散制动安全单步 (q_cmd, v_cmd)</text>
+
+            <!-- ============ L1: Base Kernel ============ -->
+            <rect x="20" y="564" width="736" height="86" rx="10" fill="#1c2028" stroke="#2c323f" stroke-width="1.2" />
+            <text x="32" y="584" font-size="12" font-weight="700" fill="#f1f5f9">L1 · 无依赖数学与契约基座（消除循环依赖的底层锚点）</text>
+
+            <!-- core_types -->
+            <g class="arch-node" data-node="core_types">
+              <rect class="node-bg" x="32" y="594" width="348" height="46" rx="8" fill="#161920" stroke="#2c323f" stroke-width="1.3" />
+              <!-- Mini sketch: struct blocks -->
+              <rect x="44" y="603" width="32" height="28" rx="4" fill="#1c2028" stroke="#94a3b8" stroke-width="1.2" />
+              <rect x="49" y="608" width="22" height="5" rx="1" fill="#a78bfa" />
+              <rect x="49" y="616" width="16" height="4" rx="1" fill="#94a3b8" />
+              <rect x="49" y="623" width="20" height="4" rx="1" fill="#94a3b8" />
+              <text x="88" y="613" font-size="12" font-weight="700" fill="#f1f5f9">core/types.py</text>
+              <text x="88" y="631" font-size="12" fill="#94a3b8">RobotSpec · JointLimits · MITParams</text>
+            </g>
+
+            <!-- core_trajectory -->
+            <g class="arch-node" data-node="core_trajectory">
+              <rect class="node-bg" x="394" y="594" width="350" height="46" rx="8" fill="#161920" stroke="#2c323f" stroke-width="1.3" />
+              <!-- Mini sketch: smooth S-curve bounded by dashed rails -->
+              <rect x="406" y="603" width="46" height="28" rx="4" fill="#1c2028" stroke="#f59e0b" stroke-width="1.2" />
+              <line x1="410" y1="608" x2="448" y2="608" stroke="#f87171" stroke-width="1" stroke-dasharray="2 2" />
+              <line x1="410" y1="626" x2="448" y2="626" stroke="#f87171" stroke-width="1" stroke-dasharray="2 2" />
+              <path d="M 411 623 C 422 623, 428 611, 447 611" fill="none" stroke="#f59e0b" stroke-width="1.8" />
+              <text x="464" y="613" font-size="12" font-weight="700" fill="#f1f5f9">core/trajectory.py</text>
+              <text x="464" y="631" font-size="12" fill="#94a3b8">N-DOF 安全投影 · TrajectoryBuffer</text>
+            </g>
+
+            <!-- Arrows Slots -> Core/Control with explicit payload pills -->
+            <line x1="148" y1="686" x2="148" y2="650" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-primary)" />
+            <rect x="64" y="657" width="168" height="22" rx="11" fill="#1c2028" stroke="#a78bfa" stroke-width="1" />
+            <text x="148" y="672" text-anchor="middle" font-size="12" font-weight="600" fill="#a78bfa">校验规则 &amp; CLI 参数</text>
+
+            <line x1="388" y1="686" x2="388" y2="650" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-success)" />
+            <rect x="296" y="657" width="184" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1" />
+            <text x="388" y="672" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">↑ N 路单帧 RGB (H×W×3)</text>
+
+            <line x1="628" y1="686" x2="628" y2="650" stroke="#f59e0b" stroke-width="1.6" marker-start="url(#arr-c2)" marker-end="url(#arr-c2)" />
+            <rect x="528" y="657" width="200" height="22" rx="11" fill="#1c2028" stroke="#f59e0b" stroke-width="1" />
+            <text x="628" y="672" text-anchor="middle" font-size="12" font-weight="600" fill="#f59e0b">↓ 单步目标 ⇄ ↑ 电机反馈</text>
+
+            <!-- ============ L0: Three Extension Slots ============ -->
+            <rect x="20" y="686" width="736" height="114" rx="10" fill="#1e2e31" stroke="#307f6a" stroke-width="1.4" />
+            <text x="32" y="706" font-size="12" font-weight="700" fill="#34d399">三大横向扩展插槽（Registry 注册注入 · 新增模型 / 相机 / 机型零内核改动）</text>
+
+            <!-- slot_policies -->
+            <g class="arch-node" data-node="slot_policies">
+              <rect class="node-bg" x="32" y="716" width="232" height="74" rx="8" fill="#1c2028" stroke="#34d399" stroke-width="1.4" />
+              <!-- Mini sketch: plug-in stacked cards -->
+              <rect x="44" y="730" width="38" height="32" rx="4" fill="#161920" stroke="#34d399" stroke-width="1.2" />
+              <rect x="50" y="736" width="26" height="6" rx="1.5" fill="#34d399" />
+              <rect x="50" y="745" width="26" height="6" rx="1.5" fill="#267f63" />
+              <rect x="50" y="754" width="26" height="5" rx="1.5" fill="none" stroke="#34d399" stroke-dasharray="2 2" />
+              <text x="94" y="737" font-size="12" font-weight="700" fill="#f1f5f9">deploy/policies/</text>
+              <text x="94" y="755" font-size="12" fill="#94a3b8">pi05 · lingbot · openwam</text>
+              <text x="94" y="775" font-size="12" font-weight="600" fill="#34d399">+ 新模型配置插槽</text>
+            </g>
+
+            <!-- slot_cameras -->
+            <g class="arch-node" data-node="slot_cameras">
+              <rect class="node-bg" x="278" y="716" width="224" height="74" rx="8" fill="#1c2028" stroke="#34d399" stroke-width="1.4" />
+              <!-- Mini sketch: camera lens + RGB tiles -->
+              <rect x="290" y="732" width="34" height="24" rx="5" fill="#161920" stroke="#34d399" stroke-width="1.3" />
+              <circle cx="307" cy="744" r="7" fill="#1c3e38" stroke="#34d399" stroke-width="1.3" />
+              <circle cx="307" cy="744" r="2.5" fill="#34d399" />
+              <rect x="296" y="727" width="12" height="5" rx="1.5" fill="#34d399" />
+              <text x="336" y="737" font-size="12" font-weight="700" fill="#f1f5f9">deploy/cameras/</text>
+              <text x="336" y="755" font-size="12" fill="#94a3b8">manager · realsense · sim</text>
+              <text x="336" y="775" font-size="12" font-weight="600" fill="#34d399">+ 任意 N 路 / 新后端</text>
+            </g>
+
+            <!-- slot_robots -->
+            <g class="arch-node" data-node="slot_robots">
+              <rect class="node-bg" x="516" y="716" width="228" height="74" rx="8" fill="#1c2028" stroke="#34d399" stroke-width="1.4" />
+              <!-- Mini sketch: 6-DOF articulated robot arm -->
+              <line x1="528" y1="770" x2="554" y2="770" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round" />
+              <line x1="541" y1="770" x2="536" y2="748" stroke="#f59e0b" stroke-width="2.4" stroke-linecap="round" />
+              <line x1="536" y1="748" x2="555" y2="736" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" />
+              <circle cx="541" cy="768" r="3" fill="#1c2028" stroke="#f59e0b" stroke-width="1.5" />
+              <circle cx="536" cy="748" r="3" fill="#1c2028" stroke="#f59e0b" stroke-width="1.5" />
+              <polyline points="555,736 562,732 560,740" fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-linecap="round" />
+              <text x="572" y="737" font-size="12" font-weight="700" fill="#f1f5f9">deploy/robots/</text>
+              <text x="572" y="755" font-size="12" fill="#94a3b8">panthera/ (SDK·预检·双臂)</text>
+              <text x="572" y="775" font-size="12" font-weight="600" fill="#34d399">+ 新机型 (Franka/SO101)</text>
+            </g>
+
+            <!-- ============ FluxVLA Right Column Blocks ============ -->
+            <!-- FluxVLA serving/zmq_server -->
+            <g class="arch-node" data-node="fluxvla_serve">
+              <rect class="node-bg" x="932" y="182" width="168" height="178" rx="10" fill="#1c2028" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="1.3" />
+              <!-- Mini sketch: GPU server rack -->
+              <rect x="984" y="196" width="64" height="36" rx="4" fill="#161920" stroke="#94a3b8" stroke-width="1.2" />
+              <line x1="992" y1="208" x2="1040" y2="208" stroke="#94a3b8" stroke-width="1.2" />
+              <line x1="992" y1="220" x2="1040" y2="220" stroke="#94a3b8" stroke-width="1.2" />
+              <circle cx="996" cy="202" r="2" fill="#34d399" />
+              <circle cx="996" cy="214" r="2" fill="#60a5fa" />
+              <circle cx="996" cy="226" r="2" fill="#f59e0b" />
+              <text x="1016" y="256" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">serving/serve.py</text>
+              <text x="1016" y="276" text-anchor="middle" font-size="12" fill="#94a3b8">zmq_server.py</text>
+              <text x="1016" y="296" text-anchor="middle" font-size="12" fill="#94a3b8">InferencePolicy</text>
+              <text x="1016" y="324" text-anchor="middle" font-size="12" font-weight="600" fill="#94a3b8">进程隔离 · 只通信</text>
+            </g>
+
+            <!-- FluxVLA models -->
+            <g class="arch-node" data-node="fluxvla_models">
+              <rect class="node-bg" x="932" y="388" width="168" height="126" rx="10" fill="#1c2028" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="1.3" />
+              <!-- Mini sketch: neural net nodes -->
+              <circle cx="984" cy="410" r="4" fill="#94a3b8" />
+              <circle cx="984" cy="426" r="4" fill="#94a3b8" />
+              <circle cx="1016" cy="404" r="4" fill="#94a3b8" />
+              <circle cx="1016" cy="418" r="4" fill="#94a3b8" />
+              <circle cx="1016" cy="432" r="4" fill="#94a3b8" />
+              <circle cx="1048" cy="418" r="4.5" fill="#60a5fa" />
+              <line x1="988" y1="410" x2="1012" y2="404" stroke="#94a3b8" stroke-width="1" />
+              <line x1="988" y1="410" x2="1012" y2="418" stroke="#94a3b8" stroke-width="1" />
+              <line x1="988" y1="426" x2="1012" y2="418" stroke="#94a3b8" stroke-width="1" />
+              <line x1="988" y1="426" x2="1012" y2="432" stroke="#94a3b8" stroke-width="1" />
+              <line x1="1020" y1="404" x2="1044" y2="418" stroke="#94a3b8" stroke-width="1" />
+              <line x1="1020" y1="418" x2="1044" y2="418" stroke="#94a3b8" stroke-width="1" />
+              <line x1="1020" y1="432" x2="1044" y2="418" stroke="#94a3b8" stroke-width="1" />
+              <text x="1016" y="460" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">fluxvla/models/</text>
+              <text x="1016" y="480" text-anchor="middle" font-size="12" fill="#94a3b8">PI0.5 / LingBot / ...</text>
+              <text x="1016" y="500" text-anchor="middle" font-size="12" fill="#94a3b8">保持原样不动</text>
+            </g>
+
+            <!-- FluxVLA scripts/test -->
+            <g class="arch-node" data-node="fluxvla_ext">
+              <rect class="node-bg" x="932" y="544" width="168" height="104" rx="10" fill="#1c2028" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="1.3" />
+              <text x="1016" y="582" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">scripts/ &amp; test/</text>
+              <text x="1016" y="604" text-anchor="middle" font-size="12" fill="#94a3b8">benchmark / serving</text>
+              <text x="1016" y="626" text-anchor="middle" font-size="12" fill="#94a3b8">直接导入 deploy.core.*</text>
+            </g>
+
+            <!-- Clean Non-Crossing Boundary Arrows: deploy/ <-> FluxVLA (x=744..932) -->
+            <!-- 1. Obs Request (ZMQ) -->
+            <line x1="744" y1="206" x2="932" y2="206" stroke="#34d399" stroke-width="2" marker-end="url(#arr-success)" />
+            <rect x="774" y="182" width="140" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1.1" />
+            <text x="844" y="197" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">ZMQ: 单帧+qpos →</text>
+
+            <!-- 2. Action Chunk Reply (ZMQ) -->
+            <line x1="932" y1="252" x2="744" y2="252" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr-c1)" />
+            <rect x="774" y="258" width="140" height="22" rx="11" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1" />
+            <text x="844" y="273" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">← Action Chunk</text>
+
+            <!-- 3. execv launch -->
+            <line x1="744" y1="322" x2="932" y2="322" stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-primary)" />
+            <rect x="780" y="328" width="128" height="22" rx="11" fill="#1c2028" stroke="#a78bfa" stroke-width="1.1" />
+            <text x="844" y="343" text-anchor="middle" font-size="12" font-weight="600" fill="#a78bfa">execv 启动命令 →</text>
+
+            <!-- Internal FluxVLA call -->
+            <line x1="1016" y1="360" x2="1016" y2="388" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+          
+  </g>
+</svg>

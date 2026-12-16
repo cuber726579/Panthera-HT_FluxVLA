@@ -1,0 +1,41 @@
+# Model template: PI0.5 dual-arm DAgger / teleop data collection.
+# Copy to deploy/configs/local/<name>.yaml and fill in machine-specific paths and camera serials.
+robot:
+  base: ../base/robot.yaml
+  control_mode: mit_all
+  homing:
+    timeout_s: 20
+    tolerance: 0.08
+
+cameras:
+  base: ../base/cameras.yaml
+  # Override camera serials (and optional sensor controls) in local/:
+  # streams:
+  #   cam_high: {serial: 'YOUR_HEAD_CAMERA_SERIAL'}
+  #   cam_left_wrist: {serial: 'YOUR_WRIST_CAMERA_SERIAL'}
+
+trajectory:
+  base: ../base/trajectory.yaml
+  inference_mode: async
+  rtc_method: prefix
+  rtc_initial_delay_s: 0.25
+
+policy:
+  base: ../base/policy.yaml
+  model: PI05FlowMatching
+  model_config: ${ROOT}/configs/pi05/pi05_paligemma_panthera_inference.py
+  checkpoint: path/to/pi05_checkpoint/model.safetensors
+  statistics: path/to/dataset_statistics.json
+  tokenizer_root: path/to/pi05_tokenizer
+
+recorder:
+  log_root: ${ROOT}/deploy/runs/pi05-dagger
+
+session:
+  instruction: Pick the white cylindrical bottle up and set it onto the pad
+  state_source: previous-target
+  seed: 7
+  max_steps: 3600
+
+dagger:
+  base: ../base/dagger.yaml

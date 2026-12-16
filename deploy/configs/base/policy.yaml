@@ -1,0 +1,5 @@
+endpoint: tcp://127.0.0.1:5555
+policy_timeout_s: 30
+warmup_runs: 2
+compress: null
+param_dtype: checkpoint

@@ -1,0 +1,53 @@
+enabled: true
+
+leader:
+  config: ${SDK_ROOT}/panthera_python/robot_param/Leader.yaml
+  simulated: false
+  active_in_dry_run: true
+  motor_timeout_ms: 150
+  rest_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  gravity_torque_limit: [15.0, 30.0, 30.0, 15.0, 5.0, 5.0]
+  friction_coulomb: [0.04, 0.01, 0.12, 0.01, 0.04, 0.04]
+  friction_viscous: [0.01, 0.01, 0.05, 0.01, 0.02, 0.02]
+  friction_vel_threshold: 0.06
+  gripper:
+    shadow_kp: 0.6
+    shadow_kd: 0.04
+    spring_pos: 1.5
+    spring_kp: 0.0
+    spring_kd: 0.02
+    friction_coulomb: 0.06
+    friction_viscous: 0.0
+    vel_threshold: 0.15
+    force_feedback: 0.0
+    torque_limit: 3.0
+
+shadow:
+  enabled: true
+  velocity: 1.0
+  kp: [8.0, 16.0, 16.0, 8.0, 6.0, 2.0]
+  kd: [0.8, 1.5, 1.5, 0.8, 0.5, 0.15]
+
+align:
+  velocity: 1.0
+  tolerance_rad: 0.12
+  timeout_s: 5.0
+  kp_scale: 1.5
+
+teleop:
+  velocity: 1.0
+  acceleration: 2.0
+  tracking_error: 0.5
+  divergence_limit_rad: 1.0
+  divergence_time_s: 1.5
+
+auto_takeover:
+  enabled: false
+  grab_threshold_rad: 0.15
+  grab_time_s: 0.3
+
+trigger:
+  backend: keyboard
+  device: ''
+  mode: toggle
+  key: space

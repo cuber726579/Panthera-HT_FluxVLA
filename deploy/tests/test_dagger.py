@@ -1,4 +1,3 @@
-import io
 """Offline dual-arm acceptance: no SDK constructor, device or policy checkpoint is used."""
 from contextlib import ExitStack
 import json
@@ -11,40 +10,46 @@ import numpy as np
 import pytest
 import yaml
 
-from deploy.panthera.config import DeployConfig
-from deploy.panthera.dual_control import DualControl
-from deploy.panthera.leader import JointLimits, SimulatedLeaderBackend
-from deploy.panthera.policy_client import _decode_array
-from deploy.panthera.robot import Health, RobotProcess, SimulatedBackend, preflight_dual
-from deploy.panthera.runner import run
-from deploy.panthera.trajectory import JointTrackingError
-from deploy.panthera.trigger import ScriptedTrigger, EvdevTrigger
+from deploy.control.dual_arm import DualArmController as DualControl
+from deploy.control.ipc import Health
+from deploy.control.process import RobotProcess
+from deploy.core.config import DEFAULT_DAGGER_CONFIG, DeployConfig
+from deploy.core.policy_client import _decode_array
+from deploy.core.runner import run
+from deploy.core.trajectory import JointTrackingError
+from deploy.core.trigger import EvdevTrigger, KeyboardTrigger, ScriptedTrigger
+from deploy.core.types import JointLimits
+from deploy.robots.panthera.follower import FollowerDriver, SimulatedBackend
+from deploy.robots.panthera.leader import LeaderDriver, SimulatedLeaderBackend
+from deploy.robots.panthera.preflight import preflight_dual
 from deploy.tests.test_session import Loopback
 from deploy.tools.replay_action_smoothing import replay
 
 
 def config(*overrides):
-    return DeployConfig.load(overrides=['dagger.enabled=true',
-        'robot.simulated=true', 'dagger.leader_simulated=true', 'cameras.simulated=true',
-        'dagger.trigger_backend=none', 'cameras.camera_warmup_frames=1',
-        'cameras.camera_width=32', 'cameras.camera_height=24',
+    return DeployConfig.load(overrides=['dagger.enabled=true', 'robot.control_mode=pos_vel',
+        'robot.simulated=true', 'dagger.leader.simulated=true', 'cameras.simulated=true',
+        'dagger.trigger.backend=none',
+        'cameras.streams.cam_high.warmup_frames=1', 'cameras.streams.cam_left_wrist.warmup_frames=1',
+        'cameras.streams.cam_high.width=32', 'cameras.streams.cam_left_wrist.width=32',
+        'cameras.streams.cam_high.height=24', 'cameras.streams.cam_left_wrist.height=24',
         *overrides])
 
 
 def sdks(cfg):
     return [yaml.safe_load(Path(path).read_text())['robot'] for path in
-            (cfg.robot.robot_config, cfg.dagger.leader_config)]
+            (cfg.robot.driver['robot_config'], cfg.dagger.leader.config)]
 
 
 def control(cfg):
     return DualControl(cfg, JointLimits.intersection(*sdks(cfg)))
 
 
-@pytest.mark.parametrize('bad', ['dagger.servo_hz=175', 'dagger.leader_motor_timeout_ms=0',
-    'dagger.leader_motor_timeout_ms=501', 'dagger.gravity_torque_limit=[30,1,1,1,1,1]',
-    'dagger.teleop_acceleration=3', 'dagger.teleop_velocity=2', 'dagger.leader_rest_pose=[4,0,0,0,0,0]',
-    'dagger.trigger_backend=evdev', 'dagger.leader_config=${SDK_ROOT}/panthera_python/robot_param/Follower.yaml',
-    'dagger.align_kp_scale=0', 'dagger.align_kp_scale=4'])
+@pytest.mark.parametrize('bad', ['robot.servo_hz=175', 'dagger.leader.motor_timeout_ms=0',
+    'dagger.leader.motor_timeout_ms=501', 'dagger.leader.gravity_torque_limit=[30,1,1,1,1,1]',
+    'dagger.teleop.acceleration=3', 'dagger.teleop.velocity=2', 'dagger.leader.rest_pose=[4,0,0,0,0,0]',
+    'dagger.trigger.backend=evdev', 'dagger.leader.config=${SDK_ROOT}/panthera_python/robot_param/Follower.yaml',
+    'dagger.align.kp_scale=0', 'dagger.align.kp_scale=4'])
 def test_invalid_config(bad):
     with pytest.raises(ValueError):
         config(bad)
@@ -57,18 +62,18 @@ def test_dual_limits_and_preflight():
     with pytest.raises(ValueError, match='intersection'):
         JointLimits.intersection(follower, leader)
     cfg.robot.simulated = False
-    cfg.dagger.leader_simulated = False
-    with patch('deploy.panthera.robot.sdk_serial_ports', return_value=['/fake/a', '/fake/b']), \
-            patch('deploy.panthera.robot.check_owners') as check_owners:
+    cfg.dagger.leader.simulated = False
+    with patch('deploy.robots.panthera.preflight.sdk_serial_ports', return_value=['/fake/a', '/fake/b']), \
+            patch('deploy.robots.panthera.preflight.check_owners') as check_owners:
         preflight_dual(cfg, follower, leader)
     check_owners.assert_called_once_with(['/fake/a', '/fake/b'])
-    with patch('deploy.panthera.robot.sdk_serial_ports', return_value=['/fake/a', '/fake/a']), \
+    with patch('deploy.robots.panthera.preflight.sdk_serial_ports', return_value=['/fake/a', '/fake/a']), \
             pytest.raises(RuntimeError, match='same physical port'):
         preflight_dual(cfg, follower, leader)
 
 
 def test_manual_projection_and_recovery():
-    cfg = config('dagger.divergence_time_s=.1')
+    cfg = config('dagger.teleop.divergence_time_s=.1')
     ctrl = control(cfg)
     period = ctrl.buffer.period_ns
     now = time.monotonic_ns()
@@ -85,7 +90,7 @@ def test_manual_projection_and_recovery():
             break
         assert row['action_sdk'] == row['leader_measured_sdk'] == hand.tolist()
         assert row['applied_sdk'] != row['action_sdk']
-        assert np.max(abs(ctrl.v)) <= cfg.dagger.teleop_velocity
+        assert np.max(abs(ctrl.v)) <= cfg.dagger.teleop.velocity
         assert np.all(ctrl.q >= ctrl.limits.lower) and np.all(ctrl.q <= ctrl.limits.upper)
     assert ctrl.reason == 'divergence' and row['action_sdk'] is None
     ctrl.request('takeover', now+10*period)
@@ -97,7 +102,8 @@ def test_manual_projection_and_recovery():
 
 
 def test_grab_alignment_timeout_and_stale_block():
-    cfg = config('dagger.auto_takeover=true', 'dagger.grab_time_s=.05', 'dagger.align_timeout_s=.15')
+    cfg = config('dagger.auto_takeover.enabled=true', 'dagger.auto_takeover.grab_time_s=.05',
+                 'dagger.align.timeout_s=.15')
     ctrl = control(cfg)
     now = time.monotonic_ns()
     ctrl.begin('dagger', now)
@@ -117,7 +123,7 @@ def test_grab_alignment_timeout_and_stale_block():
 
 def test_golden_wire_episode(tmp_path):
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=65', 'trajectory.execute_steps=3',
-                 'trajectory.rtc_delay_steps=3', 'robot.return_to_zero_on_exit=true')
+                 'trajectory.rtc_delay_steps=3', 'robot.homing.on_exit=true')
     trigger = ScriptedTrigger([(8, 'takeover'), (45, 'handback'), (63, 'end_success')])
     server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.007))
     try:
@@ -140,8 +146,8 @@ def test_golden_wire_episode(tmp_path):
         if row['action_source'] not in ('human', 'policy'):
             assert row['action_sdk'] is None
     speeds = np.array([r['velocity_sdk'] for r in commands])
-    assert abs(np.diff(speeds, axis=0)).max() <= cfg.dagger.teleop_acceleration/30 + 1e-8
-    assert abs(speeds).max() <= cfg.dagger.teleop_velocity
+    assert abs(np.diff(speeds, axis=0)).max() <= cfg.dagger.teleop.acceleration/30 + 1e-8
+    assert abs(speeds).max() <= cfg.dagger.teleop.velocity
     requests = [r for r in rows if r['event'] == 'inference_request']
     # Requests use the original seed + chunk, so inspect the first post-handback request on the wire.
     next_policy = next(r for r in policy if r['step'] > human[-1]['step'])
@@ -161,7 +167,7 @@ def test_golden_wire_episode(tmp_path):
 def test_teleop_scoring_discard_and_quit(tmp_path):
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=6')
     with patch('builtins.input', side_effect=['s 4', '', 'd', '', 'f', 'q']), \
-            patch('deploy.panthera.policy_client.PolicyClient', side_effect=AssertionError):
+            patch('deploy.core.runner.PolicyClient', side_effect=AssertionError):
         run('teleop', cfg, trigger=ScriptedTrigger([]), interactive=True)
     records = [json.loads(p.read_text()) for p in sorted(tmp_path.glob('*/episode_meta.json'))]
     assert len(list(tmp_path.iterdir())) == len(records) == 2
@@ -208,8 +214,8 @@ def test_both_stop_on_original_fault(tmp_path, monkeypatch, arm, error):
 
 
 def test_evdev_hold_grab_release():
-    cfg = config().dagger
-    cfg.trigger_mode = 'hold'
+    cfg = config().dagger.trigger
+    cfg.mode = 'hold'
     trigger = EvdevTrigger(cfg)
     module = Mock()
     module.ecodes.ecodes = {'KEY_SPACE': 57}
@@ -227,7 +233,6 @@ def test_evdev_hold_grab_release():
 
 def test_leader_watchdog_compensation_and_readonly():
     from types import SimpleNamespace
-    from deploy.panthera.leader import LeaderDriver
     cfg = config()
     device = Mock(motor_count=6)
     driver = LeaderDriver(cfg, False, device)
@@ -241,7 +246,7 @@ def test_leader_watchdog_compensation_and_readonly():
     device.get_friction_compensation.return_value = np.ones(6)
     driver.send_gravity_comp(v)
     pos, vel, torque, kp, kd = device.pos_vel_tqe_kp_kd.call_args.args
-    np.testing.assert_array_equal(torque, cfg.dagger.gravity_torque_limit)
+    np.testing.assert_array_equal(torque, cfg.dagger.leader.gravity_torque_limit)
     assert not np.any([kp, kd])
     device.gripper_control_MIT.assert_called_once_with(1.5, 0, 0., 0., .02, send=False)
     device.gripper_control_MIT.reset_mock()
@@ -253,7 +258,7 @@ def test_leader_watchdog_compensation_and_readonly():
     with pytest.raises(RuntimeError, match='rejected'):
         driver.hold_here()
     device.reset_mock()
-    cfg.dagger.leader_active_in_dry_run = False
+    cfg.dagger.leader.active_in_dry_run = False
     passive = LeaderDriver(cfg, True, device)
     passive.start()
     passive.feedback()
@@ -263,7 +268,7 @@ def test_leader_watchdog_compensation_and_readonly():
 
 
 def test_nonzero_leader_parked_until_stop():
-    cfg = config('dagger.leader_rest_pose=[.12,0,0,0,0,0]')
+    cfg = config('dagger.leader.rest_pose=[.12,0,0,0,0,0]')
     robot = RobotProcess(cfg)
     try:
         robot.begin_episode('teleop')
@@ -278,8 +283,7 @@ def test_nonzero_leader_parked_until_stop():
 def test_hardware_independent_keyboard_pause_and_disablement():
     import pty
     import termios
-    from deploy.panthera.trigger import KeyboardTrigger
-    cfg = config().dagger
+    cfg = config().dagger.trigger
     master, slave = pty.openpty()
     try:
         with os.fdopen(slave, 'r') as tty_stream:
@@ -327,7 +331,7 @@ def test_alignment_ignores_gripper_and_limits_first_human_step():
     ctrl.follower_tick(0, measured, hand, False)
     row = ctrl.follower_tick(ctrl.buffer.period_ns, measured, hand, False)
     assert row['action_source'] == 'human' and row['action_sdk'][6] == .7
-    assert 0 < row['applied_sdk'][6] - measured[6] <= cfg.robot.max_gripper_step + 1e-12
+    assert 0 < row['applied_sdk'][6] - measured[6] <= cfg.robot.gripper.max_step + 1e-12
 
 
 def test_invalid_policy_install_enters_hold():
@@ -351,7 +355,7 @@ class ContactFollower(FaultFollower):
             self.blocked = True
         return measured
 
-    def send(self, target, velocity, homing):
+    def send_pos_vel(self, target, velocity, homing):
         if getattr(self, 'blocked', False):
             Path(os.environ['DUAL_TRACE'], 'command_after_contact').touch()
 
@@ -383,7 +387,7 @@ def test_run_joint_collision_fault_stops_both_arms(tmp_path, monkeypatch, mode, 
         if mode == 'dagger':
             server = Loopback(cfg, on_predict=lambda rtc: None)
             stack.callback(server.close)
-        stack.enter_context(patch('deploy.panthera.robot.RobotProcess', return_value=robot))
+        stack.enter_context(patch('deploy.core.runner.RobotProcess', return_value=robot))
         stack.enter_context(patch.object(robot, 'snapshot', side_effect=snapshot))
         with pytest.raises(JointTrackingError, match=error) as caught:
             run(mode, cfg, interactive=False, trigger=ContactTrigger([]))
@@ -399,7 +403,7 @@ class ParkingFollower(SimulatedBackend):
         self.initial[0] = .3
         self.commands = []
 
-    def send(self, target, velocity, homing):
+    def send_pos_vel(self, target, velocity, homing):
         self.commands.append(target.tolist())
 
     def stop(self):
@@ -414,7 +418,7 @@ class ParkingLeader(SimulatedLeaderBackend):
 
     def feedback(self):
         q, v = super().feedback()
-        if np.max(abs(q[:6] - self.d.leader_rest_pose)) < .01:
+        if np.max(abs(q[:6] - self.d.leader.rest_pose)) < .01:
             if self.arrived is None:
                 self.arrived = time.monotonic()
         else:
@@ -428,7 +432,7 @@ class ParkingLeader(SimulatedLeaderBackend):
 
 @pytest.mark.parametrize('interrupted', [False, True])
 def test_close_parks_leader_and_holds_nonzero_follower(tmp_path, monkeypatch, interrupted):
-    cfg = config('robot.return_to_zero_on_exit=false', 'dagger.leader_rest_pose=[.12,0,0,0,0,0]')
+    cfg = config('robot.homing.on_exit=false', 'dagger.leader.rest_pose=[.12,0,0,0,0,0]')
     monkeypatch.setenv('DUAL_TRACE', str(tmp_path))
     robot = RobotProcess(cfg, backend_factory=ParkingFollower, leader_factory=ParkingLeader)
     if interrupted:
@@ -440,7 +444,7 @@ def test_close_parks_leader_and_holds_nonzero_follower(tmp_path, monkeypatch, in
     else:
         robot.close(return_to_zero=False)  # Normal end of run() uses this explicit flag.
     pose, settled = json.loads((tmp_path/'leader.stop').read_text())
-    np.testing.assert_allclose(pose[:6], cfg.dagger.leader_rest_pose, atol=.01)
+    np.testing.assert_allclose(pose[:6], cfg.dagger.leader.rest_pose, atol=.01)
     assert settled >= .2
     commands = json.loads((tmp_path/'follower.stop').read_text())
     assert len(commands) >= 6
@@ -498,7 +502,7 @@ def test_dual_submit_updates_shared_state_immediately():
 
 def test_dagger_policy_executes_continuously_without_wiping_buffer(tmp_path):
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=60', 'trajectory.execute_steps=15',
-                 'trajectory.rtc_delay_steps=8', 'robot.return_to_zero_on_exit=false')
+                 'trajectory.rtc_delay_steps=8', 'robot.homing.on_exit=false')
     server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.15))
     try:
         run('dagger', cfg, interactive=False, trigger=ScriptedTrigger([]))
@@ -517,8 +521,8 @@ def test_dagger_policy_executes_continuously_without_wiping_buffer(tmp_path):
 
 def test_dagger_prints_keyboard_shortcuts_and_mode_transitions(tmp_path, capsys):
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=30', 'trajectory.execute_steps=5',
-                 'trajectory.rtc_delay_steps=3', 'dagger.trigger_backend=keyboard',
-                 'robot.return_to_zero_on_exit=false')
+                 'trajectory.rtc_delay_steps=3', 'dagger.trigger.backend=keyboard',
+                 'robot.homing.on_exit=false')
     trigger = ScriptedTrigger([(8, 'takeover'), (22, 'end_success')])
     server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.005))
     try:
@@ -533,11 +537,8 @@ def test_dagger_prints_keyboard_shortcuts_and_mode_transitions(tmp_path, capsys)
 
 def test_mit_teleop_drivers_align_with_sdk_5_teleop_control():
     from types import SimpleNamespace
-    from deploy.panthera.leader import LeaderDriver
-    from deploy.panthera.robot import FollowerDriver
 
-    cfg = config('dagger.follower_teleop_mode=mit')
-    d = cfg.dagger
+    cfg = config('robot.control_mode=mit')
 
     # FollowerDriver MIT path
     f_dev = Mock(motor_count=6)
@@ -554,20 +555,21 @@ def test_mit_teleop_drivers_align_with_sdk_5_teleop_control():
     # Error within torque cap (0.5 / 4.0 = 0.125 rad): passes target & velocity directly
     target_near = np.array([.2, .3, .4, -.1, .05, -.05, .15])
     vel7 = np.array([.5, -.5, .2, 1.2, -.3, 1.5, -.4])
-    follower.send_mit(target_near, vel7, d)
+    mit = cfg.robot.mit.to_params()
+    follower.send_mit(target_near, vel7, mit)
     f_dev.gripper_control_MIT.assert_called_once_with(.15, -.4, 0., 4., .4, send=False)
     # Large error (1.1 - 0.1 = 1.0 rad): clamps target to 0.1 + 0.125 = 0.225 (0.5 Nm)
     # and matches measured velocity (0.4) when moving toward target so kd does not brake free motion.
     f_dev.gripper_control_MIT.reset_mock()
     target7 = np.array([.2, .3, .4, -.1, .05, -.05, 1.1])
-    follower.send_mit(target7, vel7, d)
+    follower.send_mit(target7, vel7, mit)
     g_pos, g_vel, g_tau, g_kp, g_kd = f_dev.gripper_control_MIT.call_args.args
     assert g_pos == pytest.approx(.225) and g_vel == pytest.approx(.4) and (g_tau, g_kp, g_kd) == (0., 4., .4)
     # When stalled on an object (v=0) or reversing (v<0 while opening), velocity feedforward is zeroed.
     for v_meas in (0., -.4):
         f_dev.gripper_control_MIT.reset_mock()
         follower.v[6] = v_meas
-        follower.send_mit(target7, vel7, d)
+        follower.send_mit(target7, vel7, mit)
         g_pos, g_vel, g_tau, g_kp, g_kd = f_dev.gripper_control_MIT.call_args.args
         assert g_pos == pytest.approx(.225) and (g_vel, g_tau, g_kp, g_kd) == (0., 0., 4., .4)
     assert f_dev.gripper_control_MIT.call_args.kwargs == {'send': False}
@@ -575,8 +577,8 @@ def test_mit_teleop_drivers_align_with_sdk_5_teleop_control():
     np.testing.assert_allclose(pos, target7[:6])
     np.testing.assert_allclose(vel, vel7[:6])
     np.testing.assert_allclose(tau, np.full(6, 1.7))
-    assert kp == [10., 21., 21., 16., 13., 1.]
-    assert kd == [1., 2., 2., .9, .8, .1]
+    assert kp == [10., 21., 21., 16., 13., 2.]
+    assert kd == [1., 2., 2., .9, .8, .15]
 
     # Default HUMAN gravity comp: gripper kp=0, damping only, no force-feedback kick
     l_dev = Mock(motor_count=6)
@@ -595,8 +597,8 @@ def test_mit_teleop_drivers_align_with_sdk_5_teleop_control():
     assert l_dev.gripper_control_MIT.call_args.kwargs == {'send': False}
 
     # Optional gripper force feedback + spring when explicitly enabled
-    cfg_fb = config('dagger.follower_teleop_mode=mit', 'dagger.gripper_spring_kp=0.2',
-                    'dagger.leader_gripper_force_feedback=0.5')
+    cfg_fb = config('robot.control_mode=mit', 'dagger.leader.gripper.spring_kp=0.2',
+                    'dagger.leader.gripper.force_feedback=0.5')
     l_dev.get_friction_compensation.side_effect = [np.array(.06), np.zeros(6)]
     leader_fb = LeaderDriver(cfg_fb, False, l_dev)
     _, lv = leader_fb.feedback()
@@ -614,7 +616,7 @@ class MitRecordingFollower(SimulatedBackend):
         self.mit_calls = 0
         self.posvel_calls = 0
 
-    def send(self, target, velocity, homing):
+    def send_pos_vel(self, target, velocity, homing):
         self.posvel_calls += 1
 
     def send_mit(self, target7, vel7, dagger):
@@ -641,13 +643,13 @@ class FastMitLeader(SimulatedLeaderBackend):
 def test_mit_teleop_high_freq_and_clean_handback_from_high_speed(tmp_path, monkeypatch):
     monkeypatch.setenv('DUAL_TRACE', str(tmp_path))
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=60', 'trajectory.execute_steps=5',
-                 'trajectory.rtc_delay_steps=3', 'dagger.follower_teleop_mode=mit',
-                 'robot.return_to_zero_on_exit=true')
+                 'trajectory.rtc_delay_steps=3', 'robot.control_mode=mit',
+                 'robot.homing.on_exit=true')
     trigger = ScriptedTrigger([(5, 'takeover'), (35, 'handback'), (55, 'end_success')])
     server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.005))
     robot = RobotProcess(cfg, backend_factory=MitRecordingFollower, leader_factory=FastMitLeader)
     try:
-        with patch('deploy.panthera.robot.RobotProcess', return_value=robot):
+        with patch('deploy.core.runner.RobotProcess', return_value=robot):
             run('dagger', cfg, interactive=False, trigger=trigger)
     finally:
         server.close()
@@ -667,8 +669,7 @@ def test_mit_teleop_high_freq_and_clean_handback_from_high_speed(tmp_path, monke
 
 def test_aligning_keeps_leader_gripper_on_commanded_pose_and_human_uses_zero_kp():
     from types import SimpleNamespace
-    from deploy.panthera.leader import LeaderDriver
-    cfg = config('dagger.follower_teleop_mode=mit')
+    cfg = config('robot.control_mode=mit')
     ctrl = control(cfg)
     l_dev = Mock(motor_count=6)
     l_states = [SimpleNamespace(fault=0, time=10, position=.1, velocity=0., torque=0.) for _ in range(7)]
@@ -688,8 +689,8 @@ def test_aligning_keeps_leader_gripper_on_commanded_pose_and_human_uses_zero_kp(
     g_pos, _, g_tau, g_kp, g_kd = l_dev.gripper_control_MIT.call_args.args
     assert g_pos == pytest.approx(.05) and (g_tau, g_kp, g_kd) == (0., .2, .02)
     _, _, _, a_kp, a_kd = l_dev.pos_vel_tqe_kp_kd.call_args.args
-    np.testing.assert_allclose(a_kp, [k * cfg.dagger.align_kp_scale for k in cfg.dagger.shadow_kp])
-    np.testing.assert_allclose(a_kd, [k * cfg.dagger.align_kp_scale for k in cfg.dagger.shadow_kd])
+    np.testing.assert_allclose(a_kp, [k * cfg.dagger.align.kp_scale for k in cfg.dagger.shadow.kp])
+    np.testing.assert_allclose(a_kd, [k * cfg.dagger.align.kp_scale for k in cfg.dagger.shadow.kd])
     ctrl.mode = 'HUMAN'
     ctrl.leader_tick(leader, lq, lv, measured, follower_gripper_torque=-1.2)
     _, _, g_tau, g_kp, g_kd = l_dev.gripper_control_MIT.call_args.args
@@ -699,13 +700,13 @@ def test_aligning_keeps_leader_gripper_on_commanded_pose_and_human_uses_zero_kp(
 def test_mit_all_never_switches_to_posvel_and_interpolates(tmp_path, monkeypatch):
     monkeypatch.setenv('DUAL_TRACE', str(tmp_path))
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=65', 'trajectory.execute_steps=5',
-                 'trajectory.rtc_delay_steps=3', 'dagger.follower_teleop_mode=mit_all',
-                 'robot.return_to_zero_on_exit=true')
+                 'trajectory.rtc_delay_steps=3', 'robot.control_mode=mit_all',
+                 'robot.homing.on_exit=true')
     trigger = ScriptedTrigger([(8, 'takeover'), (35, 'handback'), (60, 'end_success')])
     server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.005))
     robot = RobotProcess(cfg, backend_factory=MitRecordingFollower, leader_factory=FastMitLeader)
     try:
-        with patch('deploy.panthera.robot.RobotProcess', return_value=robot):
+        with patch('deploy.core.runner.RobotProcess', return_value=robot):
             run('dagger', cfg, interactive=False, trigger=trigger)
     finally:
         server.close()
@@ -722,7 +723,7 @@ def test_mit_all_never_switches_to_posvel_and_interpolates(tmp_path, monkeypatch
 
 
 def test_handback_preserves_commanded_gripper_for_controller_and_policy():
-    cfg = config('dagger.follower_teleop_mode=mit_all')
+    cfg = config('robot.control_mode=mit_all')
     ctrl = control(cfg)
     now = time.monotonic_ns()
     ctrl.begin('dagger', now)
@@ -745,13 +746,13 @@ def test_handback_preserves_commanded_gripper_for_controller_and_policy():
 def test_dagger_open_gripper_on_start_and_home_preserves_closed_gripper(tmp_path, monkeypatch, teleop_mode, open_on_start):
     monkeypatch.setenv('DUAL_TRACE', str(tmp_path))
     cfg = config(f'recorder.log_root={tmp_path}', 'session.max_steps=10', 'trajectory.execute_steps=5',
-                 'trajectory.rtc_delay_steps=2', f'dagger.follower_teleop_mode={teleop_mode}',
-                 f'robot.open_gripper_on_start={str(open_on_start).lower()}',
-                 'robot.return_to_zero_on_exit=true')
+                 'trajectory.rtc_delay_steps=2', f'robot.control_mode={teleop_mode}',
+                 f'robot.gripper.open_on_start={str(open_on_start).lower()}',
+                 'robot.homing.on_exit=true')
     server = Loopback(cfg, on_predict=lambda rtc: time.sleep(.005))
     robot = RobotProcess(cfg, backend_factory=MitRecordingFollower)
     try:
-        with patch('deploy.panthera.robot.RobotProcess', return_value=robot):
+        with patch('deploy.core.runner.RobotProcess', return_value=robot):
             run('dagger', cfg, interactive=False, trigger=ScriptedTrigger([(5, 'end_success')]))
     finally:
         server.close()
@@ -769,11 +770,11 @@ def test_dagger_open_gripper_on_start_and_home_preserves_closed_gripper(tmp_path
     # Exit HOMING must preserve a closed gripper (never open and drop a held object).
     ctrl = control(cfg)
     now = time.monotonic_ns()
-    closed_pose = np.array([.1, .2, 0., 0., 0., 0., cfg.robot.gripper_closed])
+    closed_pose = np.array([.1, .2, 0., 0., 0., 0., cfg.robot.gripper.closed])
     ctrl.q = closed_pose.copy()
     ctrl.change('HOMING', now)
     ctrl.follower_tick(now, closed_pose, closed_pose, False, home_follower=True)
-    assert ctrl.q[6] == pytest.approx(cfg.robot.gripper_closed)
+    assert ctrl.q[6] == pytest.approx(cfg.robot.gripper.closed)
 
 
 class StictionFollower(SimulatedBackend):
@@ -793,12 +794,12 @@ class StictionLeader(SimulatedLeaderBackend):
 
 
 def test_mit_stiction_homing_succeeds_with_dagger_tolerance_and_reports_diagnostics():
-    dagger_yaml = DeployConfig.load(Path('deploy/configs/openpi_panthera_15000_dagger.yaml'),
-                                    overrides=['robot.simulated=true', 'dagger.leader_simulated=true'])
-    assert dagger_yaml.robot.return_zero_tolerance == pytest.approx(.08)
+    dagger_yaml = DeployConfig.load(DEFAULT_DAGGER_CONFIG,
+                                    overrides=['robot.simulated=true', 'dagger.leader.simulated=true'])
+    assert dagger_yaml.robot.homing.tolerance == pytest.approx(.08)
 
-    ok_cfg = config('dagger.follower_teleop_mode=mit_all', 'robot.return_zero_tolerance=0.08',
-                    'robot.return_zero_timeout_s=2')
+    ok_cfg = config('robot.control_mode=mit_all', 'robot.homing.tolerance=0.08',
+                    'robot.homing.timeout_s=2')
     robot = RobotProcess(ok_cfg, backend_factory=StictionFollower, leader_factory=StictionLeader)
     try:
         robot.home()
@@ -806,8 +807,8 @@ def test_mit_stiction_homing_succeeds_with_dagger_tolerance_and_reports_diagnost
     finally:
         robot.close(return_to_zero=False)
 
-    tight_cfg = config('dagger.follower_teleop_mode=mit_all', 'robot.return_zero_tolerance=0.03',
-                       'robot.return_zero_timeout_s=0.35')
+    tight_cfg = config('robot.control_mode=mit_all', 'robot.homing.tolerance=0.03',
+                       'robot.homing.timeout_s=0.35')
     robot = RobotProcess(tight_cfg, backend_factory=StictionFollower, leader_factory=StictionLeader)
     with pytest.raises(TimeoutError, match=r'Dual arm parking timed out.*follower=.*leader='):
         try:
@@ -817,10 +818,10 @@ def test_mit_stiction_homing_succeeds_with_dagger_tolerance_and_reports_diagnost
 
 
 def test_leader_homing_is_slow_smooth_and_synced_with_follower():
-    cfg = config('robot.return_zero_velocity=0.3', 'robot.command_velocity=0.3',
-                 'robot.command_acceleration=1.5', 'dagger.align_velocity=1.0')
-    divisor = cfg.dagger.servo_hz // cfg.robot.control_hz
-    dt_l = 1.0 / cfg.dagger.servo_hz
+    cfg = config('robot.homing.velocity=0.3', 'robot.motion.command_velocity=0.3',
+                 'robot.motion.command_acceleration=1.5', 'dagger.align.velocity=1.0')
+    divisor = cfg.robot.servo_hz // cfg.robot.control_hz
+    dt_l = 1.0 / cfg.robot.servo_hz
     dt_f = 1.0 / cfg.robot.control_hz
 
     # Case 1: Both arms start from the same non-zero pose -> move in lockstep at <= 0.3 rad/s.
@@ -845,7 +846,7 @@ def test_leader_homing_is_slow_smooth_and_synced_with_follower():
             prev_target = ctrl.leader_target.copy()
             leader.q = ctrl.leader_target.copy()
         max_desync = max(max_desync, float(np.max(np.abs(ctrl.q[:6] - ctrl.leader_target[:6]))))
-    assert max_leader_vel <= cfg.robot.return_zero_velocity + 1e-6
+    assert max_leader_vel <= cfg.robot.homing.velocity + 1e-6
     assert max_desync < 0.02
     np.testing.assert_allclose(ctrl.q[:6], 0.0, atol=1e-9)
     np.testing.assert_allclose(ctrl.leader_target[:6], 0.0, atol=1e-9)
@@ -881,8 +882,8 @@ def test_leader_homing_is_slow_smooth_and_synced_with_follower():
 
 @pytest.mark.parametrize('episode', ['dagger', 'teleop'])
 def test_alignment_starts_human_control_with_stationary_leader(episode):
-    cfg = DeployConfig.load(Path('deploy/configs/openpi_panthera_15000_dagger.yaml'),
-                            overrides=['robot.simulated=true', 'dagger.leader_simulated=true'])
+    cfg = DeployConfig.load(DEFAULT_DAGGER_CONFIG,
+                            overrides=['robot.simulated=true', 'dagger.leader.simulated=true'])
     ctrl = control(cfg)
     period = ctrl.buffer.period_ns
     pose = np.array([.1, .2, .1, 0., 0., 0., .8])

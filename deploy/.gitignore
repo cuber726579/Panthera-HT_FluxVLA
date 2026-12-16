@@ -1,3 +1,5 @@
 runs/
 save_runs/
 __pycache__/
+configs/local/*
+!configs/local/.gitkeep

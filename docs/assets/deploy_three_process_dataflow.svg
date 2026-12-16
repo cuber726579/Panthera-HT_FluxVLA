@@ -1,0 +1,254 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 678" width="1120" height="678" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif'>
+  <rect x="0" y="0" width="1120" height="678" rx="16" fill="#0f1115" stroke="#2c323f" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1118" height="56" rx="15" fill="#161920"/>
+  <line x1="0" y1="56" x2="1120" y2="56" stroke="#2c323f" stroke-width="1"/>
+  <text x="20" y="25" font-size="15" font-weight="700" fill="#f1f5f9">三进程运行时数据流拓扑图（单帧 RGB / Action Chunk / 30·180 Hz 单步伺服）</text>
+  <text x="20" y="45" font-size="12" fill="#94a3b8">进程 1 保持 FluxVLA 原生代码不改动；进程 2 与进程 3 内部解耦且保持硬实时隔离</text>
+  <rect x="576" y="16" width="79" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="589" cy="28" r="4" fill="#34d399"/><text x="599" y="32" font-size="11.5" fill="#cbd5e1">单帧 RGB</text>
+  <rect x="663" y="16" width="155" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="676" cy="28" r="4" fill="#60a5fa"/><text x="686" y="32" font-size="11.5" fill="#cbd5e1">Action Chunk (H×D)</text>
+  <rect x="826" y="16" width="138" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="839" cy="28" r="4" fill="#f59e0b"/><text x="849" y="32" font-size="11.5" fill="#cbd5e1">单步 q,v,τ / SHM</text>
+  <rect x="972" y="16" width="130" height="24" rx="12" fill="#161920" stroke="#2c323f" stroke-width="1"/><circle cx="985" cy="28" r="4" fill="#f87171"/><text x="995" y="32" font-size="11.5" fill="#cbd5e1">ErrPipe 故障异常</text>
+  <g transform="translate(0, 60)">
+
+            <defs>
+              <marker id="rt-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8" />
+              </marker>
+              <marker id="rt-success" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399" />
+              </marker>
+              <marker id="rt-c1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#60a5fa" />
+              </marker>
+              <marker id="rt-c2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b" />
+              </marker>
+              <marker id="rt-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#a78bfa" />
+              </marker>
+              <marker id="rt-error" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f87171" />
+              </marker>
+            </defs>
+
+            <!-- ============ Process 1: Policy Server ============ -->
+            <rect x="10" y="14" width="248" height="582" rx="14" fill="#161920" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 4" />
+            <text x="24" y="38" font-size="13" font-weight="700" fill="#94a3b8">进程 1 · Policy Server</text>
+            <text x="24" y="56" font-size="12" fill="#94a3b8">fluxvla 环境 (本机/远程 GPU)</text>
+            <text x="24" y="74" font-size="12" font-weight="600" fill="#94a3b8">FluxVLA 原生代码 · 不改动</text>
+
+            <!-- P1 Card 1: zmq_server -->
+            <rect x="24" y="92" width="220" height="102" rx="10" fill="#1c2028" stroke="#2c323f" stroke-width="1.3" />
+            <!-- Icon: ZMQ socket router -->
+            <rect x="100" y="102" width="68" height="24" rx="5" fill="#161920" stroke="#94a3b8" stroke-width="1.1" />
+            <circle cx="114" cy="114" r="4" fill="#34d399" />
+            <line x1="120" y1="114" x2="148" y2="114" stroke="#94a3b8" stroke-width="1.4" />
+            <circle cx="154" cy="114" r="4" fill="#60a5fa" />
+            <text x="134" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">serving/zmq_server.py</text>
+            <text x="134" y="164" text-anchor="middle" font-size="12" fill="#94a3b8">get_status / predict_action</text>
+            <text x="134" y="182" text-anchor="middle" font-size="12" fill="#94a3b8">透传 rtc / seed / prefill</text>
+
+            <!-- P1 Internal arrows: zmq_server <-> InferencePolicy -->
+            <line x1="88" y1="194" x2="88" y2="254" stroke="#34d399" stroke-width="1.7" marker-end="url(#rt-success)" />
+            <line x1="180" y1="254" x2="180" y2="194" stroke="#60a5fa" stroke-width="1.7" marker-end="url(#rt-c1)" />
+            <rect x="26" y="213" width="112" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1" />
+            <text x="82" y="228" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">↓ 单帧 + qpos</text>
+            <rect x="142" y="213" width="102" height="22" rx="11" fill="#1c2028" stroke="#60a5fa" stroke-width="1" />
+            <text x="193" y="228" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">↑ 动作块 H×D</text>
+
+            <!-- P1 Card 2: InferencePolicy -->
+            <rect x="24" y="254" width="220" height="142" rx="10" fill="#1c2028" stroke="#2c323f" stroke-width="1.3" />
+            <!-- Mini sketch: [RGB+qpos] -> Neural Chip -> [H x D chunk] -->
+            <rect x="42" y="272" width="32" height="28" rx="4" fill="#1b3733" stroke="#34d399" stroke-width="1.1" />
+            <circle cx="52" cy="282" r="3" fill="#34d399" />
+            <polyline points="46,294 56,286 68,295" fill="none" stroke="#34d399" stroke-width="1.2" />
+            <line x1="76" y1="286" x2="96" y2="286" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#rt-muted)" />
+            <rect x="98" y="268" width="54" height="36" rx="6" fill="#161920" stroke="#a78bfa" stroke-width="1.3" />
+            <text x="125" y="290" text-anchor="middle" font-size="12" font-weight="700" fill="#a78bfa">VLA</text>
+            <line x1="154" y1="286" x2="174" y2="286" stroke="#60a5fa" stroke-width="1.3" marker-end="url(#rt-c1)" />
+            <!-- Action chunk grid -->
+            <rect x="176" y="270" width="48" height="32" rx="4" fill="#222f43" stroke="#60a5fa" stroke-width="1.1" />
+            <line x1="184" y1="278" x2="216" y2="278" stroke="#60a5fa" stroke-width="1.5" />
+            <line x1="184" y1="286" x2="216" y2="286" stroke="#60a5fa" stroke-width="1.5" />
+            <line x1="184" y1="294" x2="216" y2="294" stroke="#60a5fa" stroke-width="1.5" />
+
+            <text x="134" y="330" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">InferencePolicy (GPU)</text>
+            <text x="134" y="350" text-anchor="middle" font-size="12" fill="#94a3b8">PI0.5 / LingBot V2 / OpenWAM</text>
+            <text x="134" y="370" text-anchor="middle" font-size="12" fill="#94a3b8">单帧 + 状态 → Action Chunk</text>
+
+            <!-- P1 Card 3: launcher note -->
+            <rect x="24" y="486" width="220" height="90" rx="10" fill="#1e3233" stroke="#34d399" stroke-width="1.2" />
+            <!-- Icon: play/rocket -->
+            <circle cx="52" cy="531" r="14" fill="#161920" stroke="#34d399" stroke-width="1.2" />
+            <polygon points="48,524 60,531 48,538" fill="#34d399" />
+            <text x="78" y="520" font-size="12" font-weight="700" fill="#f1f5f9">deploy/core/serve.py</text>
+            <text x="78" y="538" font-size="12" fill="#94a3b8">+ policies/*.py 拼装参数</text>
+            <text x="78" y="556" font-size="12" fill="#34d399">经 execv 拉起本进程</text>
+
+            <!-- ============ Process 2: Runner Process ============ -->
+            <rect x="410" y="14" width="290" height="582" rx="14" fill="#1a212d" stroke="#60a5fa" stroke-width="1.5" />
+            <text x="424" y="38" font-size="13" font-weight="700" fill="#60a5fa">进程 2 · Runner 主进程</text>
+            <text x="424" y="56" font-size="12" fill="#94a3b8">panthera 环境 · 编排 / 采图 / 录像</text>
+
+            <!-- P2 Card 1: policy_client -->
+            <rect x="424" y="88" width="262" height="86" rx="10" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+            <!-- Icon: SHM/JPEG packet -->
+            <rect x="438" y="106" width="38" height="28" rx="4" fill="#161920" stroke="#60a5fa" stroke-width="1.2" />
+            <rect x="444" y="112" width="12" height="16" rx="2" fill="#205a4a" stroke="#34d399" stroke-width="1" />
+            <rect x="460" y="112" width="10" height="16" rx="2" fill="#304a6c" stroke="#60a5fa" stroke-width="1" />
+            <text x="488" y="116" font-size="12" font-weight="700" fill="#f1f5f9">core/policy_client.py</text>
+            <text x="488" y="135" font-size="12" fill="#94a3b8">动态 image_keys 压缩</text>
+            <text x="488" y="154" font-size="12" fill="#94a3b8">本机 SHM 零拷贝 / 远程 JPEG</text>
+
+            <!-- P2 Internal arrows: runner <-> policy_client -->
+            <line x1="498" y1="226" x2="498" y2="174" stroke="#34d399" stroke-width="1.6" marker-end="url(#rt-success)" />
+            <line x1="612" y1="174" x2="612" y2="226" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#rt-c1)" />
+            <rect x="426" y="189" width="134" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1" />
+            <text x="493" y="204" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">↑ 单帧+qpos+RTC</text>
+            <rect x="566" y="189" width="118" height="22" rx="11" fill="#1c2028" stroke="#60a5fa" stroke-width="1" />
+            <text x="625" y="204" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">↓ Action Chunk</text>
+
+            <!-- P2 Card 2: runner + scheduler -->
+            <rect x="424" y="226" width="262" height="114" rx="10" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+            <!-- Icon: RTC sliding window + trigger -->
+            <rect x="444" y="240" width="84" height="12" rx="3" fill="#4e3a1b" stroke="#f59e0b" stroke-width="1" />
+            <rect x="492" y="255" width="96" height="12" rx="3" fill="#283c56" stroke="#60a5fa" stroke-width="1" />
+            <line x1="492" y1="237" x2="492" y2="270" stroke="#f87171" stroke-width="1.4" stroke-dasharray="2 2" />
+            <rect x="614" y="242" width="54" height="22" rx="4" fill="#161920" stroke="#fbbf24" stroke-width="1.1" />
+            <text x="641" y="257" text-anchor="middle" font-size="12" font-weight="600" fill="#fbbf24">Space</text>
+            <text x="555" y="294" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">core/runner.py + scheduler.py</text>
+            <text x="555" y="313" text-anchor="middle" font-size="12" fill="#94a3b8">SessionRunner + Hook + Trigger</text>
+            <text x="555" y="330" text-anchor="middle" font-size="12" fill="#94a3b8">组装观测 · DelayBudget · RTC 调度</text>
+
+            <!-- P2 Internal arrow: cameras -> runner -->
+            <line x1="555" y1="382" x2="555" y2="340" stroke="#34d399" stroke-width="1.8" marker-end="url(#rt-success)" />
+            <rect x="444" y="350" width="222" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1" />
+            <text x="555" y="365" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">↑ 最新同步单帧 RGB (read_latest)</text>
+
+            <!-- P2 Card 3: cameras/manager.py -->
+            <rect x="424" y="382" width="262" height="86" rx="10" fill="#1c2028" stroke="#34d399" stroke-width="1.4" />
+            <!-- Icon: multi-camera lenses -->
+            <rect x="438" y="400" width="32" height="24" rx="4" fill="#161920" stroke="#34d399" stroke-width="1.2" />
+            <circle cx="454" cy="412" r="6" fill="#1c3e38" stroke="#34d399" stroke-width="1.2" />
+            <rect x="446" y="428" width="28" height="20" rx="4" fill="#161920" stroke="#34d399" stroke-width="1.1" />
+            <circle cx="460" cy="438" r="4.5" fill="#34d399" />
+            <text x="486" y="410" font-size="12" font-weight="700" fill="#f1f5f9">cameras/manager.py (N 路)</text>
+            <text x="486" y="429" font-size="12" fill="#94a3b8">N 采集线程 + 1 回调分发线程</text>
+            <text x="486" y="448" font-size="12" fill="#94a3b8">新鲜度 &amp; 跨镜头偏斜校验</text>
+
+            <!-- P2 Internal arrow: cameras -> recorder -->
+            <line x1="555" y1="468" x2="555" y2="506" stroke="#34d399" stroke-width="1.6" marker-end="url(#rt-success)" />
+            <rect x="444" y="476" width="222" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1" />
+            <text x="555" y="491" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">↓ 30fps 逐帧回调 (RGB + ts)</text>
+
+            <!-- P2 Card 4: recorder.py -->
+            <rect x="424" y="506" width="262" height="76" rx="10" fill="#1c2028" stroke="#60a5fa" stroke-width="1.3" />
+            <!-- Icon: filmstrip + mp4/jsonl -->
+            <rect x="438" y="524" width="36" height="28" rx="4" fill="#161920" stroke="#60a5fa" stroke-width="1.2" />
+            <polygon points="452,531 463,538 452,545" fill="#60a5fa" />
+            <text x="486" y="534" font-size="12" font-weight="700" fill="#f1f5f9">core/recorder.py</text>
+            <text x="486" y="553" font-size="12" fill="#94a3b8">N 路 FFmpeg H.264 + JSONL</text>
+            <text x="486" y="570" font-size="12" fill="#94a3b8">显式 sync_events / strict_init</text>
+
+            <!-- ============ Process 3: Realtime Control Process ============ -->
+            <rect x="854" y="14" width="256" height="582" rx="14" fill="#26221f" stroke="#f59e0b" stroke-width="1.5" />
+            <text x="868" y="38" font-size="13" font-weight="700" fill="#f59e0b">进程 3 · 独立实时控制进程</text>
+            <text x="868" y="56" font-size="12" fill="#94a3b8">spawn 独占 GIL · 零图像/磁盘 I/O</text>
+
+            <!-- P3 Card 1: control/loop.py -->
+            <rect x="868" y="88" width="228" height="102" rx="10" fill="#1c2028" stroke="#f59e0b" stroke-width="1.3" />
+            <!-- Icon: clock pulse -->
+            <polyline points="908,116 922,116 922,102 938,102 938,116 954,116 954,102 970,102 970,116 986,116 986,102 1002,102 1002,116 1018,116"
+                      fill="none" stroke="#f59e0b" stroke-width="1.7" />
+            <text x="1032" y="114" font-size="12" font-weight="600" fill="#f59e0b">180Hz</text>
+            <text x="982" y="142" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">control/loop.py</text>
+            <text x="982" y="160" text-anchor="middle" font-size="12" fill="#94a3b8">30/180 Hz 单调时钟 + Pipe RPC</text>
+            <text x="982" y="178" text-anchor="middle" font-size="12" fill="#94a3b8">统一 error_pipe + 兜底急停</text>
+
+            <!-- P3 Internal arrows: loop <-> single/dual arm -->
+            <line x1="934" y1="190" x2="934" y2="246" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#rt-c1)" />
+            <line x1="1032" y1="246" x2="1032" y2="190" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#rt-c2)" />
+            <rect x="870" y="207" width="112" height="22" rx="11" fill="#1c2028" stroke="#60a5fa" stroke-width="1" />
+            <text x="926" y="222" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">↓ 动作块 H×D</text>
+            <rect x="988" y="207" width="106" height="22" rx="11" fill="#1c2028" stroke="#f59e0b" stroke-width="1" />
+            <text x="1041" y="222" text-anchor="middle" font-size="12" font-weight="600" fill="#f59e0b">↑ 状态/事件</text>
+
+            <!-- P3 Card 2: single_arm / dual_arm + trajectory -->
+            <rect x="868" y="246" width="228" height="122" rx="10" fill="#1c2028" stroke="#f59e0b" stroke-width="1.3" />
+            <!-- Icon: S-curve + limit rails + FSM -->
+            <rect x="884" y="258" width="90" height="32" rx="4" fill="#161920" stroke="#f59e0b" stroke-width="1.1" />
+            <line x1="890" y1="264" x2="968" y2="264" stroke="#f87171" stroke-width="1" stroke-dasharray="3 2" />
+            <line x1="890" y1="284" x2="968" y2="284" stroke="#f87171" stroke-width="1" stroke-dasharray="3 2" />
+            <path d="M 892 280 C 915 280, 932 268, 966 268" fill="none" stroke="#f59e0b" stroke-width="1.8" />
+            <!-- FSM mini nodes -->
+            <circle cx="998" cy="274" r="6" fill="#283c56" stroke="#60a5fa" stroke-width="1.1" />
+            <line x1="1004" y1="274" x2="1028" y2="274" stroke="#94a3b8" stroke-width="1.1" marker-end="url(#rt-muted)" />
+            <circle cx="1036" cy="274" r="6" fill="#1e483e" stroke="#34d399" stroke-width="1.1" />
+            <line x1="1042" y1="274" x2="1066" y2="274" stroke="#94a3b8" stroke-width="1.1" marker-end="url(#rt-muted)" />
+            <circle cx="1074" cy="274" r="6" fill="#4e2f34" stroke="#f87171" stroke-width="1.1" />
+
+            <text x="982" y="314" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">single_arm / dual_arm</text>
+            <text x="982" y="334" text-anchor="middle" font-size="12" fill="#94a3b8">+ core/trajectory.py (N-DOF)</text>
+            <text x="982" y="354" text-anchor="middle" font-size="12" fill="#94a3b8">动作块切片 → 离散制动安全投影</text>
+
+            <!-- P3 Internal arrows: controller <-> robots/<type> -->
+            <line x1="932" y1="368" x2="932" y2="426" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#rt-c2)" />
+            <line x1="1034" y1="426" x2="1034" y2="368" stroke="#34d399" stroke-width="1.8" marker-end="url(#rt-c2)" />
+            <rect x="864" y="386" width="118" height="22" rx="11" fill="#1c2028" stroke="#f59e0b" stroke-width="1" />
+            <text x="923" y="401" text-anchor="middle" font-size="12" font-weight="600" fill="#f59e0b">↓ 单步 q, v, τ</text>
+            <rect x="986" y="386" width="116" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1" />
+            <text x="1044" y="401" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">↑ 反馈 q, v, τ</text>
+
+            <!-- P3 Card 3: robots/<type>/ -->
+            <rect x="868" y="426" width="228" height="156" rx="10" fill="#1c2028" stroke="#34d399" stroke-width="1.4" />
+            <!-- Icon: robot arm silhouette + CAN bus pulse -->
+            <line x1="910" y1="468" x2="942" y2="468" stroke="#f59e0b" stroke-width="2.6" stroke-linecap="round" />
+            <line x1="926" y1="468" x2="920" y2="448" stroke="#f59e0b" stroke-width="2.4" stroke-linecap="round" />
+            <line x1="920" y1="448" x2="944" y2="438" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" />
+            <circle cx="926" cy="466" r="3" fill="#1c2028" stroke="#f59e0b" stroke-width="1.5" />
+            <circle cx="920" cy="448" r="3" fill="#1c2028" stroke="#f59e0b" stroke-width="1.5" />
+            <polyline points="944,438 952,434 950,443" fill="none" stroke="#f59e0b" stroke-width="1.6" />
+            <!-- CAN badge -->
+            <rect x="974" y="440" width="84" height="24" rx="5" fill="#161920" stroke="#34d399" stroke-width="1.1" />
+            <text x="1016" y="456" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">CAN 1 / 2</text>
+
+            <text x="982" y="492" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">robots/&lt;type&gt;/ 硬件适配</text>
+            <text x="982" y="512" text-anchor="middle" font-size="12" fill="#94a3b8">默认: robots/panthera/</text>
+            <text x="982" y="532" text-anchor="middle" font-size="12" fill="#94a3b8">FollowerBackend + LeaderBackend</text>
+            <text x="982" y="552" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">preflight + MotorFeedback</text>
+
+            <!-- ============ Cross-Process Arrows: P1 <-> P2 (x=258..410) ============ -->
+            <!-- Obs Request: P2 -> P1 -->
+            <line x1="410" y1="112" x2="258" y2="112" stroke="#34d399" stroke-width="2" marker-end="url(#rt-success)" />
+            <rect x="264" y="84" width="140" height="22" rx="11" fill="#1c2028" stroke="#34d399" stroke-width="1.1" />
+            <text x="334" y="99" text-anchor="middle" font-size="12" font-weight="600" fill="#34d399">← 单帧+qpos+RTC</text>
+
+            <!-- Action Chunk Reply: P1 -> P2 -->
+            <line x1="258" y1="158" x2="410" y2="158" stroke="#60a5fa" stroke-width="2" marker-end="url(#rt-c1)" />
+            <rect x="264" y="164" width="140" height="22" rx="11" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1" />
+            <text x="334" y="179" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">Action Chunk →</text>
+            <text x="334" y="140" text-anchor="middle" font-size="12" fill="#94a3b8">ZMQ (ipc SHM / tcp)</text>
+
+            <!-- ============ Cross-Process Arrows: P2 <-> P3 (x=700..854) ============ -->
+            <!-- 1. Pipe RPC: Action Chunk & Commands (P2 -> P3) -->
+            <line x1="700" y1="130" x2="854" y2="130" stroke="#60a5fa" stroke-width="2" marker-start="url(#rt-primary)" marker-end="url(#rt-c1)" />
+            <rect x="708" y="102" width="138" height="22" rx="11" fill="#1c2028" stroke="#60a5fa" stroke-width="1.1" />
+            <text x="777" y="117" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">Pipe: 动作块 / RPC</text>
+
+            <!-- 2. SHM: State Snapshot (P3 -> P2) -->
+            <line x1="854" y1="254" x2="700" y2="254" stroke="#f59e0b" stroke-width="2" marker-end="url(#rt-c2)" />
+            <rect x="708" y="226" width="138" height="22" rx="11" fill="#1c2028" stroke="#f59e0b" stroke-width="1.1" />
+            <text x="777" y="241" text-anchor="middle" font-size="12" font-weight="600" fill="#f59e0b">SHM: qpos/mode</text>
+
+            <!-- 3. Queue: Per-tick telemetry (P3 -> P2 -> recorder) -->
+            <line x1="854" y1="330" x2="700" y2="330" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#rt-muted)" />
+            <rect x="708" y="302" width="138" height="22" rx="11" fill="#1c2028" stroke="#2c323f" stroke-width="1.1" />
+            <text x="777" y="317" text-anchor="middle" font-size="12" font-weight="600" fill="#f1f5f9">Queue: 30Hz 遥测</text>
+
+            <!-- 4. ErrPipe: Exception propagation (P3 -> P2) -->
+            <line x1="854" y1="406" x2="700" y2="406" stroke="#f87171" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#rt-error)" />
+            <rect x="708" y="378" width="138" height="22" rx="11" fill="#1c2028" stroke="#f87171" stroke-width="1.1" />
+            <text x="777" y="393" text-anchor="middle" font-size="12" font-weight="600" fill="#f87171">ErrPipe: 故障异常</text>
+          
+  </g>
+</svg>

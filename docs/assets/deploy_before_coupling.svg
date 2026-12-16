@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif'>
+  <rect x="0" y="0" width="1120" height="420" rx="16" fill="#0f1115" stroke="#2c323f" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1118" height="56" rx="15" fill="#161920"/>
+  <line x1="0" y1="56" x2="1120" y2="56" stroke="#2c323f" stroke-width="1"/>
+  <text x="20" y="25" font-size="15" font-weight="700" fill="#f1f5f9">现状痛点诊断与重构解耦对比（Before → After）</text>
+  <text x="20" y="45" font-size="12" fill="#94a3b8">彻底消除 deploy/panthera/ 内的循环依赖、单双臂重复循环与三维度硬编码</text>
+  
+  <g transform="translate(0, 60)">
+
+    <!-- Left panel: Before coupling graph -->
+    <rect x="14" y="10" width="514" height="332" rx="12" fill="#2b262d" stroke="#824c54" stroke-width="1.3"/>
+    <text x="30" y="34" font-size="13" font-weight="700" fill="#f87171">重构前：deploy/panthera/ 耦合与循环依赖拓扑</text>
+    <rect x="428" y="18" width="88" height="22" rx="11" fill="#1c2028" stroke="#2c323f" stroke-width="1"/>
+    <text x="472" y="33" text-anchor="middle" font-size="11.5" font-weight="600" fill="#f87171">6 类主要耦合</text>
+    <g transform="translate(26, 44) scale(1.06, 0.92)">
+
+              <defs>
+                <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f87171" />
+                </marker>
+              </defs>
+
+              <!-- Cycle 1 -->
+              <rect x="14" y="14" width="185" height="66" rx="8" fill="#1c2028" stroke="#f87171" stroke-width="1.5" />
+              <text x="106" y="36" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">config.py (418行)</text>
+              <text x="106" y="54" text-anchor="middle" font-size="12" fill="#94a3b8">硬编码模型 + SDK校验</text>
+              <text x="106" y="70" text-anchor="middle" font-size="12" fill="#f87171">双份 MIT 参数</text>
+
+              <rect x="260" y="14" width="186" height="66" rx="8" fill="#1c2028" stroke="#f87171" stroke-width="1.5" />
+              <text x="353" y="36" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">leader.py (160行)</text>
+              <text x="353" y="54" text-anchor="middle" font-size="12" fill="#94a3b8">塞了共用 JointLimits</text>
+              <text x="353" y="70" text-anchor="middle" font-size="12" fill="#94a3b8">和 MotorFeedback</text>
+
+              <path d="M 199 38 C 225 22, 235 22, 260 38" fill="none" stroke="#f87171" stroke-width="1.8" marker-end="url(#arr-red)" />
+              <path d="M 260 58 C 235 74, 225 74, 199 58" fill="none" stroke="#f87171" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-red)" />
+              <text x="230" y="18" text-anchor="middle" font-size="12" font-weight="700" fill="#f87171">循环依赖 1</text>
+
+              <!-- Cycle 2 -->
+              <rect x="14" y="114" width="192" height="84" rx="8" fill="#1c2028" stroke="#f87171" stroke-width="1.5" />
+              <text x="110" y="136" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">robot.py (559行大杂烩)</text>
+              <text x="110" y="155" text-anchor="middle" font-size="12" fill="#94a3b8">预检+驱动+IPC+代理</text>
+              <text x="110" y="172" text-anchor="middle" font-size="12" fill="#f87171">+_control 实时循环 #1</text>
+              <text x="110" y="189" text-anchor="middle" font-size="12" fill="#f87171">+_mit_params() 伪装</text>
+
+              <rect x="260" y="114" width="186" height="84" rx="8" fill="#1c2028" stroke="#f87171" stroke-width="1.5" />
+              <text x="353" y="136" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">dual_control.py (529行)</text>
+              <text x="353" y="155" text-anchor="middle" font-size="12" fill="#94a3b8">DualControl 状态机</text>
+              <text x="353" y="172" text-anchor="middle" font-size="12" fill="#f87171">+dual_control 循环 #2</text>
+              <text x="353" y="189" text-anchor="middle" font-size="12" fill="#94a3b8">与 _control 高度重复</text>
+
+              <path d="M 206 144 C 228 130, 238 130, 260 144" fill="none" stroke="#f87171" stroke-width="1.8" marker-end="url(#arr-red)" />
+              <path d="M 260 166 C 238 180, 228 180, 206 166" fill="none" stroke="#f87171" stroke-width="1.8" marker-end="url(#arr-red)" />
+              <text x="233" y="124" text-anchor="middle" font-size="12" font-weight="700" fill="#f87171">循环依赖 2</text>
+
+              <!-- Runner & Recorder & Hardcodes -->
+              <rect x="14" y="218" width="210" height="86" rx="8" fill="#1c2028" stroke="#fbbf24" stroke-width="1.5" />
+              <text x="119" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">runner.py + recorder.py</text>
+              <text x="119" y="259" text-anchor="middle" font-size="12" fill="#94a3b8">run() 与 _collect() 双套循环</text>
+              <text x="119" y="276" text-anchor="middle" font-size="12" fill="#94a3b8">run_episode 穿插 trigger 分支</text>
+              <text x="119" y="293" text-anchor="middle" font-size="12" fill="#fbbf24">recorder 靠 self.dual 猜行为</text>
+
+              <rect x="236" y="218" width="210" height="86" rx="8" fill="#1c2028" stroke="#fbbf24" stroke-width="1.5" />
+              <text x="341" y="240" text-anchor="middle" font-size="12" font-weight="700" fill="#f1f5f9">全链路硬编码散落</text>
+              <text x="341" y="259" text-anchor="middle" font-size="12" fill="#94a3b8">6+1=7 自由度写死在 8 个文件</text>
+              <text x="341" y="276" text-anchor="middle" font-size="12" fill="#94a3b8">双摄键写死在 4 个文件</text>
+              <text x="341" y="293" text-anchor="middle" font-size="12" fill="#fbbf24">每加模型改 config + serve</text>
+            
+    </g>
+
+    <!-- Center arrow -->
+    <defs>
+      <marker id="bf-arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399"/>
+      </marker>
+    </defs>
+    <line x1="536" y1="176" x2="566" y2="176" stroke="#34d399" stroke-width="2.5" marker-end="url(#bf-arr-green)"/>
+
+    <!-- Right panel: After resolution summary -->
+    <rect x="574" y="10" width="532" height="332" rx="12" fill="#1e2d30" stroke="#2f7665" stroke-width="1.3"/>
+    <text x="590" y="34" font-size="13" font-weight="700" fill="#34d399">重构后：严格 DAG + 插件化插槽（零循环依赖）</text>
+    <rect x="974" y="18" width="120" height="22" rx="11" fill="#1c2028" stroke="#2c323f" stroke-width="1"/>
+    <text x="1034" y="33" text-anchor="middle" font-size="11.5" font-weight="600" fill="#34d399">AST 校验 0 环</text>
+
+    <!-- Card 1 -->
+    <rect x="590" y="48" width="500" height="64" rx="8" fill="#1c2028" stroke="#2c323f" stroke-width="1.2"/>
+    <rect x="590" y="48" width="4" height="64" rx="2" fill="#34d399"/>
+    <text x="606" y="70" font-size="12.5" font-weight="700" fill="#f1f5f9">1. 消除循环依赖（底层契约锚点下沉）</text>
+    <text x="606" y="92" font-size="11.5" fill="#94a3b8">RobotSpec / JointLimits / MITParams → core/types.py；MotorFeedback → panthera/</text>
+
+    <!-- Card 2 -->
+    <rect x="590" y="120" width="500" height="64" rx="8" fill="#1c2028" stroke="#2c323f" stroke-width="1.2"/>
+    <rect x="590" y="120" width="4" height="64" rx="2" fill="#60a5fa"/>
+    <text x="606" y="142" font-size="12.5" font-weight="700" fill="#f1f5f9">2. 合并单双臂实时控制循环（唯一 ControlLoop）</text>
+    <text x="606" y="164" font-size="11.5" fill="#94a3b8">control/loop.py 统一 30/180Hz 时钟、RPC、急停；single/dual 退化为纯状态机</text>
+
+    <!-- Card 3 -->
+    <rect x="590" y="192" width="500" height="64" rx="8" fill="#1c2028" stroke="#2c323f" stroke-width="1.2"/>
+    <rect x="590" y="192" width="4" height="64" rx="2" fill="#f59e0b"/>
+    <text x="606" y="214" font-size="12.5" font-weight="700" fill="#f1f5f9">3. 拆解 runner 与 recorder（组合 + 显式策略）</text>
+    <text x="606" y="236" font-size="11.5" fill="#94a3b8">独立 InferenceScheduler；统一 SessionRunner + Hook；显式 RecorderPolicy</text>
+
+    <!-- Card 4 -->
+    <rect x="590" y="264" width="500" height="64" rx="8" fill="#1c2028" stroke="#2c323f" stroke-width="1.2"/>
+    <rect x="590" y="264" width="4" height="64" rx="2" fill="#a78bfa"/>
+    <text x="606" y="286" font-size="12.5" font-weight="700" fill="#f1f5f9">4. 三大维度插件化 + 三层配置收敛（已移除 deploy/panthera/）</text>
+    <text x="606" y="308" font-size="11.5" fill="#94a3b8">policies/ · cameras/ · robots/ Registry 注入；base/model/local 展开落盘</text>
+
+  </g>
+</svg>
